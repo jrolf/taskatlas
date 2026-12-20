@@ -91,9 +91,12 @@ class TestWorkerClaims:
         task.claim("agent:worker-1", move_active=True)
         assert task.owner == "agent:worker-1"
         assert task.stage == "active"
+        first_claimed_at = task.claimed_at
+        assert first_claimed_at is not None
 
-        # Idempotent for same owner
+        # Idempotent for same owner, including the original claim timestamp
         task.claim("agent:worker-1")
+        assert task.claimed_at == first_claimed_at
 
         # Rejects competing worker until released
         with pytest.raises(ValueError, match="already claimed"):
@@ -101,13 +104,16 @@ class TestWorkerClaims:
 
         task.release(reason="Worker-1 timed out")
         assert task.owner is None
+        assert task.claimed_at is None
 
         task.claim("agent:worker-2")
         assert task.owner == "agent:worker-2"
+        assert task.claimed_at is not None
 
         # Completing automatically releases active claim
         task.complete("Indexed 10k docs")
         assert task.owner is None
+        assert task.claimed_at is None
 
 
 class TestTaskPropertyGuards:

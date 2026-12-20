@@ -2,6 +2,7 @@
 
 import copy
 from datetime import datetime, timezone
+from functools import wraps
 from types import MappingProxyType
 
 from taskatlas._event import Event
@@ -15,6 +16,41 @@ _FACTORY_TOKEN = object()
 def _now():
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _wrap_with_atlas_lock(method):
+    """Run *method* while holding the owning Atlas reentrant lock.
+
+    Entity mutations and consistent reads go through this wrapper so two
+    threads sharing one Atlas cannot interleave a claim, move, or context
+    snapshot. The lock is reentrant because helpers such as ``claim()`` call
+    ``move()`` on the same thread.
+    """
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._atlas._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def synchronize_entity_methods(cls):
+    """Wrap public instance methods on *cls* with the owning Atlas lock.
+
+    Properties stay unwrapped so simple field reads remain cheap. Graph-walking
+    queries such as ``context()``, ``progress()``, and ``claim()`` are methods
+    and therefore serialize with mutations.
+    """
+    for name, member in list(cls.__dict__.items()):
+        if name.startswith("_"):
+            continue
+        if isinstance(member, (staticmethod, classmethod, property)):
+            continue
+        if not callable(member):
+            continue
+        setattr(cls, name, _wrap_with_atlas_lock(member))
+    return cls
 
 
 def _parse_options(first, primary_key, kwargs, entity_label):
@@ -68,6 +104,10 @@ def _entity_stub(item):
     if item._entity_type == "task":
         stub["stage"] = item.stage
         stub["is_blocked"] = item.is_blocked
+        if item.owner is not None:
+            stub["owner"] = item.owner
+            if item.claimed_at is not None:
+                stub["claimed_at"] = item.claimed_at
         if item.is_held:
             stub["hold_reason"] = item.hold_reason
     elif item._entity_type == "goal":
@@ -223,7 +263,7 @@ class _WorkItem:
     def _resolve_actor(self, actor):
         if actor is not None:
             return actor
-        return self._atlas._active_actor
+        return self._atlas.actor
 
     def _emit(self, event_type, reason=None, actor=None, **data):
         ev = Event(
@@ -806,3 +846,7 @@ class _CausalWorkItem(_WorkItem):
         if self._is_terminal():
             return False
         return self.is_held or self.is_topologically_blocked
+
+
+synchronize_entity_methods(_WorkItem)
+synchronize_entity_methods(_CausalWorkItem)

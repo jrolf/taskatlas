@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- Optional `max_chars` budget on `Atlas.brief()`, entity `brief()` methods, and `atlas_orient`. Truncation keeps the ready queue visible and never exceeds the requested character cap.
+- `Atlas.claim_next()` claims the top ready leaf with the same readiness rules as `queue()` and returns hydrated context for the short worker loop.
+- Atlas save generation with compare-and-swap refusal. `save()` takes a sibling lock file, writes `generation + 1`, and refuses to overwrite a newer on-disk generation. Missing generation on load defaults to `0`. Schema stays `0.3.0`.
+- In-process `Atlas` reentrant lock around mutations, consistent queries, and `claim_next()`, so threads sharing one Atlas cannot interleave a pickup.
+- Additive `Goal.set_criterion_verdict()` records (`open`, `passed`, `failed`) beside string `criteria`. `achieve()` still does not consult verdicts.
+- `Task.claimed_at` stamped on claim and cleared on release, complete, cancel, or a terminal move. This is an observation timestamp, not a lease.
+
+### Fixed
+- `Atlas.as_actor()` now stores its overlay in a per-Atlas `ContextVar`, so overlapping actor blocks in different threads no longer stamp the wrong provenance.
+
+---
+
 ## [0.1.0] - 2026-11-18
 
 ### Added
@@ -73,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 <!-- Release links -->
-[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jrolf/taskatlas/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jrolf/taskatlas/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/jrolf/taskatlas/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/jrolf/taskatlas/releases/tag/v0.0.1

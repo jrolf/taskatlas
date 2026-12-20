@@ -1,15 +1,18 @@
 """Goal - a convergent, falsifiable outcome that Tasks work toward."""
 
 import copy
+from types import MappingProxyType
 
 from taskatlas._base import (
     _FACTORY_TOKEN,
     _CausalWorkItem,
     _check_unknown_keys,
     _entity_stub,
+    _now,
     _parse_options,
+    synchronize_entity_methods,
 )
-from taskatlas._types import GOAL_STATUSES, TERMINAL_GOAL_STATUSES
+from taskatlas._types import CRITERION_VERDICTS, GOAL_STATUSES, TERMINAL_GOAL_STATUSES
 
 
 def _normalize_criteria(raw_criteria):
@@ -27,6 +30,56 @@ def _normalize_criteria(raw_criteria):
         if item not in cleaned:
             cleaned.append(item)
     return cleaned
+
+
+def _empty_criterion_verdict():
+    """Return the default open verdict stored beside a criterion string."""
+    return {
+        "status": "open",
+        "evidence": None,
+        "updated_at": None,
+        "actor": None,
+    }
+
+
+def _normalize_criterion_verdicts(raw_verdicts, criteria):
+    """Load verdict records for *criteria*, defaulting missing entries to open.
+
+    Unknown keys are ignored so a removed criterion cannot resurrect itself
+    through a leftover verdict. Invalid statuses fail closed.
+    """
+    verdicts = {text: _empty_criterion_verdict() for text in criteria}
+    if raw_verdicts is None:
+        return verdicts
+    if not isinstance(raw_verdicts, dict):
+        raise TypeError("criterion_verdicts must be a dict keyed by criterion text")
+    for text, record in raw_verdicts.items():
+        if text not in verdicts:
+            continue
+        if not isinstance(record, dict):
+            raise TypeError(f"Criterion verdict for {text!r} must be a dict")
+        status = record.get("status", "open")
+        if status not in CRITERION_VERDICTS:
+            raise ValueError(
+                f"Invalid criterion verdict {status!r}. "
+                f"Must be one of {list(CRITERION_VERDICTS)}"
+            )
+        evidence = record.get("evidence")
+        if evidence is not None and not isinstance(evidence, str):
+            raise TypeError("criterion verdict evidence must be a string or None")
+        actor = record.get("actor")
+        if actor is not None and (not isinstance(actor, str) or not actor.strip()):
+            raise ValueError("criterion verdict actor must be a non-empty string or None")
+        updated_at = record.get("updated_at")
+        if updated_at is not None and not isinstance(updated_at, str):
+            raise TypeError("criterion verdict updated_at must be a string or None")
+        verdicts[text] = {
+            "status": status,
+            "evidence": evidence,
+            "updated_at": updated_at,
+            "actor": actor,
+        }
+    return verdicts
 
 
 class Goal(_CausalWorkItem):
@@ -72,6 +125,11 @@ class Goal(_CausalWorkItem):
         self._child_goal_ids = []
         self._task_ids = []
         self._criteria = criteria
+        # Verdicts sit beside the string criteria. Missing records mean "open".
+        # achieve() still ignores these records so existing callers keep working.
+        self._criterion_verdicts = {
+            text: _empty_criterion_verdict() for text in criteria
+        }
         self._outcome = outcome
 
     def _is_satisfied(self):
@@ -163,16 +221,71 @@ class Goal(_CausalWorkItem):
         if text in self._criteria:
             return
         self._criteria.append(text)
+        self._criterion_verdicts[text] = _empty_criterion_verdict()
         self._touch()
         self._emit("criterion_added", actor=actor, criterion=text)
 
     def remove_criterion(self, text, *, actor=None):
-        """Remove an existing acceptance criterion."""
+        """Remove an existing acceptance criterion and its verdict record."""
         if text not in self._criteria:
             raise ValueError(f"Criterion {text!r} not present on {self._id!r}")
         self._criteria.remove(text)
+        self._criterion_verdicts.pop(text, None)
         self._touch()
         self._emit("criterion_removed", actor=actor, criterion=text)
+
+    @property
+    def criterion_verdicts(self):
+        """Return verdict records in criterion order as immutable mappings.
+
+        Each record has ``criterion``, ``status`` (``open``, ``passed``, or
+        ``failed``), optional ``evidence``, ``updated_at``, and ``actor``.
+        Criteria without an explicit verdict report ``status='open'``.
+        """
+        records = []
+        for text in self._criteria:
+            record = dict(self._criterion_verdicts.get(text) or _empty_criterion_verdict())
+            record["criterion"] = text
+            records.append(MappingProxyType(record))
+        return tuple(records)
+
+    def set_criterion_verdict(self, text, status, *, evidence=None, actor=None):
+        """Record an ``open``, ``passed``, or ``failed`` verdict for one criterion.
+
+        This is additive bookkeeping. ``achieve()`` does not consult verdicts,
+        so a Goal can still be marked achieved while criteria remain open.
+        """
+        if text not in self._criteria:
+            raise ValueError(f"Criterion {text!r} not present on {self._id!r}")
+        if status not in CRITERION_VERDICTS:
+            raise ValueError(
+                f"Invalid criterion verdict {status!r}. "
+                f"Must be one of {list(CRITERION_VERDICTS)}"
+            )
+        if evidence is not None and not isinstance(evidence, str):
+            raise TypeError("evidence must be a string or None")
+
+        previous = self._criterion_verdicts.get(text) or _empty_criterion_verdict()
+        if previous["status"] == status and previous["evidence"] == evidence:
+            return
+
+        resolved_actor = self._resolve_actor(actor)
+        record = {
+            "status": status,
+            "evidence": evidence,
+            "updated_at": _now(),
+            "actor": resolved_actor,
+        }
+        self._criterion_verdicts[text] = record
+        self._touch()
+        self._emit(
+            "criterion_verdict_changed",
+            actor=resolved_actor,
+            criterion=text,
+            old_status=previous["status"],
+            new_status=status,
+            evidence=evidence,
+        )
 
     @property
     def outcome(self):
@@ -585,6 +698,7 @@ class Goal(_CausalWorkItem):
         ctx.update({
             "summary": self._summary,
             "criteria": list(self._criteria),
+            "criterion_verdicts": [dict(record) for record in self.criterion_verdicts],
             "outcome": self._outcome,
             "archived": self._archived,
             "hold_reason": self._hold_reason,
@@ -611,11 +725,15 @@ class Goal(_CausalWorkItem):
         })
         return ctx
 
-    def brief(self):
-        """Render a token-tight Markdown briefing for this Goal."""
+    def brief(self, *, max_chars=None):
+        """Render a token-tight Markdown briefing for this Goal.
+
+        ``max_chars`` optionally caps the rendered size. The default remains
+        unlimited so existing callers keep the full briefing.
+        """
         from taskatlas._views import render_goal_brief
 
-        return render_goal_brief(self)
+        return render_goal_brief(self, max_chars=max_chars)
 
     # ------------------------------------------------------------------
     # Serialization
@@ -630,6 +748,12 @@ class Goal(_CausalWorkItem):
             "child_goal_ids": list(self._child_goal_ids),
             "task_ids": list(self._task_ids),
             "criteria": list(self._criteria),
+            "criterion_verdicts": {
+                text: copy.deepcopy(
+                    self._criterion_verdicts.get(text) or _empty_criterion_verdict()
+                )
+                for text in self._criteria
+            },
             "outcome": self._outcome,
             "hold_reason": self._hold_reason,
         })
@@ -660,5 +784,12 @@ class Goal(_CausalWorkItem):
         )
         goal._child_goal_ids = list(data.get("child_goal_ids", []))
         goal._task_ids = list(data.get("task_ids", []))
+        goal._criterion_verdicts = _normalize_criterion_verdicts(
+            data.get("criterion_verdicts"),
+            goal._criteria,
+        )
         goal._base_load(data)
         return goal
+
+
+synchronize_entity_methods(Goal)

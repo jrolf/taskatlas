@@ -1,5 +1,7 @@
 """Tests for board, progressive tree, critical-path readiness queue, summary, and briefs."""
 
+import pytest
+
 import taskatlas as ta
 
 
@@ -170,3 +172,65 @@ class TestCriticalPathReadinessQueue:
         q_ids = [item["id"] for item in atlas.queue()]
         # Urgent tactical outage fix still wins #1; among equal medium tasks, high-dream task wins!
         assert q_ids == [t_ops_urgent.id, t_dream_med.id, t_ops_med.id]
+
+
+class TestBriefCharBudget:
+    def _large_atlas(self):
+        atlas = ta.Atlas("Budget Probe")
+        dream = atlas.add_dream("Long horizon", status="active")
+        goal = dream.add_goal("Ship many tasks", status="active")
+        for i in range(30):
+            task = goal.add_task(
+                f"Ready task with a deliberately long title {i}",
+                stage="ready",
+            )
+            if i % 2:
+                task.hold(f"Waiting on an external dependency with a long reason {i}")
+        return atlas
+
+    def test_default_brief_is_unchanged_when_budget_omitted(self):
+        atlas = self._large_atlas()
+        assert atlas.brief() == atlas.brief(max_chars=None)
+        assert len(atlas.brief()) > 400
+
+    def test_atlas_brief_never_exceeds_max_chars_and_keeps_ready_queue(self):
+        atlas = self._large_atlas()
+        full = atlas.brief()
+        budget = 400
+        truncated = atlas.brief(max_chars=budget)
+
+        assert len(full) > budget
+        assert len(truncated) <= budget
+        assert "## Ready Queue" in truncated
+        assert "...[brief truncated]" in truncated
+
+    def test_entity_briefs_honor_max_chars(self):
+        atlas = ta.Atlas("Entity briefs")
+        dream = atlas.add_dream(
+            "Self-healing infra",
+            vision="Zero-page overnight incident recovery with a long vision statement.",
+            status="active",
+        )
+        goal = dream.add_goal(
+            "Automated rollback",
+            status="active",
+            criteria=["Rollback completes under 30 seconds"],
+        )
+        task = goal.add_task("Health probe", stage="ready")
+        task.note("Probe covers liveness and readiness.")
+
+        for entity in (dream, goal, task):
+            full = entity.brief()
+            truncated = entity.brief(max_chars=80)
+            assert entity.brief() == entity.brief(max_chars=None)
+            assert len(truncated) <= 80
+            if len(full) > 80:
+                assert "...[brief truncated]" in truncated
+                assert truncated.startswith(full.split("\n", 1)[0][:12])
+
+    def test_invalid_max_chars_raises(self):
+        atlas = ta.Atlas("Bad budget")
+        atlas.add_task("Work", stage="ready")
+        for bad in (0, -1, 1.5, True, "80"):
+            with pytest.raises(ValueError, match="max_chars"):
+                atlas.brief(max_chars=bad)
