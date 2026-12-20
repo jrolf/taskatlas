@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.2.0] - 2026-12-20
+
 ### Added
 - Optional `max_chars` budget on `Atlas.brief()`, entity `brief()` methods, and `atlas_orient`. Truncation keeps the ready queue visible and never exceeds the requested character cap.
 - `Atlas.claim_next()` claims the top ready leaf with the same readiness rules as `queue()` and returns hydrated context for the short worker loop.
@@ -84,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 <!-- Release links -->
-[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jrolf/taskatlas/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jrolf/taskatlas/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/jrolf/taskatlas/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/jrolf/taskatlas/releases/tag/v0.0.1
