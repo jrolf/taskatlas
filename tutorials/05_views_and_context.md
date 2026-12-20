@@ -95,6 +95,11 @@ When feeding state into an LLM prompt (such as `ThoughtFlow`'s `THOUGHT`), `.bri
 ```python
 print(atlas.brief())
 print(dream.brief())
-print(backend.brief())
+print(backend.brief())  # Goal briefs list each criterion with its open/passed/failed verdict
 print(routes.brief())
+
+# Optional hard character budget for prompt-safe orientation.
+# Truncation keeps the ready queue visible and appends '...[brief truncated]'.
+print(atlas.brief(max_chars=1200))
+print(routes.brief(max_chars=400))
 ```

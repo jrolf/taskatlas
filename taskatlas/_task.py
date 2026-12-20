@@ -9,6 +9,7 @@ from taskatlas._base import (
     _entity_stub,
     _now,
     _parse_options,
+    synchronize_entity_methods,
 )
 from taskatlas._types import TASK_STAGES, TERMINAL_TASK_STAGES
 
@@ -79,6 +80,9 @@ class Task(_CausalWorkItem):
         self._child_task_ids = []
         self._goal_ids = deduped_goal_ids
         self._owner = owner
+        # claimed_at records when the current owner took the task. It is not a
+        # lease: nothing expires automatically. Legacy payloads may omit it.
+        self._claimed_at = None
         self._result = result
 
         if stage in TERMINAL_TASK_STAGES and self._result is None:
@@ -140,7 +144,7 @@ class Task(_CausalWorkItem):
 
         if stage in TERMINAL_TASK_STAGES:
             self._hold_reason = None
-            self._owner = None
+            self._clear_claim()
             self._result = {
                 "status": stage,
                 "summary": reason or "",
@@ -204,7 +208,7 @@ class Task(_CausalWorkItem):
         old = self._stage
         self._stage = "done"
         self._hold_reason = None
-        self._owner = None
+        self._clear_claim()
         self._result = receipt
         self._updated_at = now
 
@@ -258,7 +262,7 @@ class Task(_CausalWorkItem):
         old = self._stage
         self._stage = "canceled"
         self._hold_reason = None
-        self._owner = None
+        self._clear_claim()
         self._result = receipt
         self._updated_at = now
 
@@ -288,11 +292,33 @@ class Task(_CausalWorkItem):
             "Cannot assign to 'owner' directly; use claim(owner) or release()"
         )
 
+    @property
+    def claimed_at(self):
+        """UTC timestamp of the current claim, or None when the task is unclaimed.
+
+        This is an observation, not a lease. TaskAtlas never expires a claim
+        because ``claimed_at`` is old.
+        """
+        return self._claimed_at
+
+    @claimed_at.setter
+    def claimed_at(self, value):
+        raise AttributeError(
+            "Cannot assign to 'claimed_at' directly; use claim() or release()"
+        )
+
+    def _clear_claim(self):
+        """Drop owner and claimed_at together so terminal/release paths stay aligned."""
+        self._owner = None
+        self._claimed_at = None
+
     def claim(self, owner=None, *, move_active=False, reason=None, actor=None):
         """Claim exclusive worker ownership of this Task.
 
         Raises ``ValueError`` if the Task is terminal or already claimed by a
         different owner (preventing race-like double pickup across workers).
+        The first successful claim stamps ``claimed_at``. Same-owner reclaim
+        keeps the original timestamp unless a legacy payload omitted it.
         """
         if self._is_terminal():
             raise ValueError(f"Cannot claim terminal task {self._id!r}")
@@ -310,13 +336,21 @@ class Task(_CausalWorkItem):
 
         if self._owner != claimer:
             self._owner = claimer
+            self._claimed_at = _now()
             self._touch()
             self._emit(
                 "task_claimed",
                 reason=reason,
                 actor=resolved_actor or claimer,
                 owner=claimer,
+                claimed_at=self._claimed_at,
             )
+        elif self._claimed_at is None:
+            # Legacy claimed tasks may have an owner and no timestamp. Stamp
+            # the reclaim so later observers can see when this worker last
+            # confirmed the claim, without treating the stamp as a lease.
+            self._claimed_at = _now()
+            self._touch()
 
         if move_active and self._stage in ("inbox", "ready"):
             self.move(
@@ -330,7 +364,7 @@ class Task(_CausalWorkItem):
         if self._owner is None:
             return
         previous = self._owner
-        self._owner = None
+        self._clear_claim()
         self._touch()
         self._emit(
             "task_released",
@@ -523,6 +557,8 @@ class Task(_CausalWorkItem):
             ctx["archived"] = True
         if self._owner is not None:
             ctx["owner"] = self._owner
+            if self._claimed_at is not None:
+                ctx["claimed_at"] = self._claimed_at
         if self.is_held:
             ctx["hold_reason"] = self._hold_reason
 
@@ -591,6 +627,7 @@ class Task(_CausalWorkItem):
             "summary": self._summary,
             "archived": self._archived,
             "owner": self._owner,
+            "claimed_at": self._claimed_at,
             "hold_reason": self._hold_reason,
             "result": self.result,
             "parent": parent_stub,
@@ -611,11 +648,15 @@ class Task(_CausalWorkItem):
         })
         return ctx
 
-    def brief(self):
-        """Render a token-tight Markdown briefing for this Task."""
+    def brief(self, *, max_chars=None):
+        """Render a token-tight Markdown briefing for this Task.
+
+        ``max_chars`` optionally caps the rendered size. The default remains
+        unlimited so existing callers keep the full briefing.
+        """
         from taskatlas._views import render_task_brief
 
-        return render_task_brief(self)
+        return render_task_brief(self, max_chars=max_chars)
 
     # ------------------------------------------------------------------
     # Serialization
@@ -629,6 +670,7 @@ class Task(_CausalWorkItem):
             "child_task_ids": list(self._child_task_ids),
             "goal_ids": list(self._goal_ids),
             "owner": self._owner,
+            "claimed_at": self._claimed_at,
             "hold_reason": self._hold_reason,
             "result": copy.deepcopy(self._result),
         })
@@ -658,5 +700,16 @@ class Task(_CausalWorkItem):
             _token=_FACTORY_TOKEN,
         )
         task._child_task_ids = list(data.get("child_task_ids", []))
+        claimed_at = data.get("claimed_at")
+        if claimed_at is not None and not isinstance(claimed_at, str):
+            raise TypeError("claimed_at must be a string or None")
+        # An unowned task cannot carry a claim timestamp.
+        if task._owner is None:
+            task._claimed_at = None
+        else:
+            task._claimed_at = claimed_at
         task._base_load(data)
         return task
+
+
+synchronize_entity_methods(Task)

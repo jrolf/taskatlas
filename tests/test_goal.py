@@ -28,6 +28,53 @@ class TestGoalLifecycleAndCriteria:
         assert goal.status == "achieved"
         assert "18ms" in goal.outcome
 
+    def test_criterion_verdicts_are_additive_and_do_not_gate_achieve(self):
+        atlas = ta.Atlas("Verdicts")
+        goal = atlas.add_goal(
+            "Ship ingestion v1",
+            status="active",
+            criteria=["Replay harness green", "Runbook published"],
+        )
+
+        assert [record["status"] for record in goal.criterion_verdicts] == [
+            "open",
+            "open",
+        ]
+        goal.set_criterion_verdict(
+            "Replay harness green",
+            "passed",
+            evidence="CI run 1842",
+            actor="agent:reviewer",
+        )
+        goal.set_criterion_verdict("Runbook published", "failed", evidence="Draft only")
+
+        records = {record["criterion"]: record for record in goal.criterion_verdicts}
+        assert records["Replay harness green"]["status"] == "passed"
+        assert records["Replay harness green"]["evidence"] == "CI run 1842"
+        assert records["Runbook published"]["status"] == "failed"
+
+        # Verdicts are bookkeeping. achieve() still succeeds with a failed criterion.
+        goal.achieve(outcome="Shipped with a documented runbook gap.")
+        assert goal.status == "achieved"
+
+        restored = ta.Atlas.from_dict(atlas.to_dict()).get_goal(goal.id)
+        restored_records = {
+            record["criterion"]: record["status"]
+            for record in restored.criterion_verdicts
+        }
+        assert restored_records["Replay harness green"] == "passed"
+        assert restored_records["Runbook published"] == "failed"
+
+        goal.remove_criterion("Runbook published")
+        assert "Runbook published" not in [
+            record["criterion"] for record in goal.criterion_verdicts
+        ]
+
+        with pytest.raises(ValueError, match="not present"):
+            goal.set_criterion_verdict("Missing", "passed")
+        with pytest.raises(ValueError, match="Invalid criterion verdict"):
+            goal.set_criterion_verdict("Replay harness green", "maybe")
+
     def test_abandon_and_archive_preserve_resolution(self):
         atlas = ta.Atlas("Abandonment")
         goal = atlas.add_goal("Speculative integration", status="proposed")

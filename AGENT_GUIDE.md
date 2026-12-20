@@ -23,19 +23,23 @@ Supporting records:
 1. **No unbound entities:** Never call `ta.Dream(...)`, `ta.Goal(...)`, or `ta.Task(...)` directly. Create entities via `atlas.add_dream(...)`, `atlas.add_goal(...)` / `dream.add_goal(...)` / `goal.add_goal(...)`, and `atlas.add_task(...)` / `goal.add_task(...)` / `task.add_task(...)`.
 2. **Dreams are optional and flat:** Use `Dream` when tracking enduring visions across multiple goals. You cannot attach a `Task` directly to a `Dream` without an intervening `Goal`, and `Dream` cannot participate in causal `depends_on` links (use `Goal`/`Task` for prerequisites, and `relates_to`/`derived_from` for Dream cross-references).
 3. **Creation vs. attachment:** `add_goal()` / `add_task()` always *creates* a new entity. Use `attach_goal()` / `attach_task()` and `detach_goal()` / `detach_task()` to wire or re-parent existing entities.
-4. **Read-only tracked attributes:** Fields like `stage`, `status`, `priority`, `title`, `tags`, `owner`, `hold_reason`, and `archived` are read-only properties. Mutate them through audited methods (`move`, `complete`, `cancel`, `hold`, `unhold`, `claim`, `release`, `set_status`, `set_priority`, `set_title`, `add_tag`, `archive`) and supply a `reason` so history explains *why* state changed.
+4. **Read-only tracked attributes:** Fields like `stage`, `status`, `priority`, `title`, `tags`, `owner`, `claimed_at`, `hold_reason`, and `archived` are read-only properties. Mutate them through audited methods (`move`, `complete`, `cancel`, `hold`, `unhold`, `claim`, `release`, `set_status`, `set_priority`, `set_title`, `add_tag`, `add_criterion`, `set_criterion_verdict`, `archive`) and supply a `reason` so history explains *why* state changed.
 
 ---
 
 ## 2. Fast Agent Loop (Python API)
+
+Planner and architect roles can keep the explicit queue/claim/inspect path. Worker roles can use the shorter `claim_next()` helper, which applies the same readiness rules and returns hydrated context.
+
+### Planner loop
 
 ```python
 import taskatlas as ta
 
 atlas = ta.Atlas.load("atlas.json")
 
-# 1. Orient in minimal tokens
-print(atlas.brief(queue_limit=5))
+# 1. Orient in minimal tokens. Pass max_chars when the brief must fit a prompt tail.
+print(atlas.brief(queue_limit=5, max_chars=1200))
 
 # 2. Pull top critical-path ready leaf task (already excludes blocked, held,
 #    review, paused-goal, dormant-dream, and peer-claimed tasks)
@@ -60,14 +64,36 @@ if queue:
             data={"tests_passed": 18},
         )
 
-        # 6. Check if parent Goal criteria are now satisfied
+        # 6. Record criterion verdicts as evidence arrives. achieve() does not
+        #    require every criterion to be passed.
         for gid in task.effective_goal_ids:
             goal = atlas.get_goal(gid)
             if goal.status == "active" and goal.progress()["done_ratio"] == 1.0:
                 goal.achieve(outcome="All scope tasks completed and verified.")
 
-    # 7. Persist atomically
+    # 7. Persist atomically. If save() reports a stale generation, reload and retry.
     atlas.save("atlas.json")
+```
+
+### Worker loop
+
+```python
+# claim_next() uses the same readiness rules as queue(), claims the top leaf,
+# and returns {'id', 'title', 'queue_entry', 'context'}. None means idle.
+claimed = atlas.claim_next(
+    "agent:builder",
+    move_active=True,
+    reason="Starting top critical-path task",
+)
+if claimed:
+    task = atlas.get_task(claimed["id"])
+    ctx = claimed["context"]  # already hydrated in full mode
+    task.note("Chose SQLite WAL mode for local state index.")
+    task.complete(
+        summary="Implemented WAL state index; 18 unit tests passing.",
+        artifacts=["src/index.py", "tests/test_index.py"],
+        data={"tests_passed": 18},
+    )
 ```
 
 ---
@@ -109,7 +135,7 @@ res = atlas.dispatch(
 
 | Tool Name | Purpose |
 |---|---|
-| `atlas_orient` | Token-tight Markdown `brief` or structured `summary` + `queue` (optional `dream_id` / `goal_id`) |
+| `atlas_orient` | Token-tight Markdown `brief` or structured `summary` + `queue` (optional `dream_id` / `goal_id` / `max_chars`) |
 | `atlas_inspect` | Hydrated `full` / `compact` context or Markdown `brief` for any entity ID |
 | `atlas_upsert_dream` | Create or update a `Dream` (`title`, `vision`, `status`, `priority`, `archive`) |
 | `atlas_upsert_goal` | Create or update a `Goal` (`title`, `status`, `dream_id`, `parent_goal_id`, `criteria`, `outcome`) |

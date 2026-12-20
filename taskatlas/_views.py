@@ -27,6 +27,8 @@ def _task_card(task):
     }
     if task.owner is not None:
         card["owner"] = task.owner
+        if task.claimed_at is not None:
+            card["claimed_at"] = task.claimed_at
     if task.is_held:
         card["hold_reason"] = task.hold_reason
     if task.archived:
@@ -83,6 +85,8 @@ def _task_tree_node(task, atlas, include_archived):
     }
     if task.owner is not None:
         node["owner"] = task.owner
+        if task.claimed_at is not None:
+            node["claimed_at"] = task.claimed_at
     if task.archived:
         node["archived"] = True
 
@@ -431,6 +435,7 @@ def render_queue(
             "priority_boosted": eff_rank > nominal_rank,
             "unblocks_count": unblocks_count,
             "owner": task.owner,
+            "claimed_at": task.claimed_at,
             "tags": list(task.tags),
             "goal_ids": list(eff_gids),
         }
@@ -518,6 +523,157 @@ def _format_priority_badge(entry):
     return eff
 
 
+# Marker appended whenever a brief is shortened to honor max_chars.
+_BRIEF_TRUNCATION_MARK = "...[brief truncated]"
+
+
+def _validate_max_chars(max_chars):
+    """Reject invalid brief budgets. ``None`` means unlimited."""
+    if max_chars is None:
+        return
+    # bool is a subclass of int, so reject it explicitly.
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+        raise ValueError("max_chars must be a positive integer or None")
+
+
+def _join_brief_sections(sections):
+    """Flatten ordered brief sections into one Markdown string."""
+    lines = []
+    for section in sections:
+        if section:
+            lines.extend(section)
+    return "\n".join(lines)
+
+
+def _section_heading_size(section):
+    """Return how many leading lines belong to a section heading.
+
+    Atlas body sections are stored as ``['', '## Title', ...]``. Entity briefs
+    keep the title on the first line of the whole document instead.
+    """
+    if not section:
+        return 0
+    if section[0] == "":
+        return 2 if len(section) > 1 else 1
+    return 1
+
+
+def _drop_last_section_item(section):
+    """Drop the last body line of a section, or the whole section if only a heading remains."""
+    heading_size = _section_heading_size(section)
+    if len(section) > heading_size:
+        return section[:-1]
+    return []
+
+
+def _hard_cap_brief(text, max_chars):
+    """Force *text* into *max_chars*, appending the truncation marker when it fits."""
+    mark = _BRIEF_TRUNCATION_MARK
+    if max_chars <= len(mark):
+        return mark[:max_chars]
+    room = max_chars - len(mark) - 1
+    clipped = text[:room].rstrip()
+    if clipped:
+        result = clipped + "\n" + mark
+    else:
+        result = mark
+    if len(result) > max_chars:
+        return result[:max_chars]
+    return result
+
+
+def _emit_truncated_brief(text, max_chars):
+    """Append the truncation marker, hard-capping if the marker would overflow."""
+    if not text:
+        return _hard_cap_brief("", max_chars)
+    candidate = text + "\n" + _BRIEF_TRUNCATION_MARK
+    if len(candidate) <= max_chars:
+        return candidate
+    return _hard_cap_brief(text, max_chars)
+
+
+def _truncate_atlas_brief(header, dreams, goals, queue, impediments, recent, max_chars):
+    """Fit an Atlas brief into *max_chars* without hiding the ready queue first.
+
+    Display order stays header, dreams, goals, ready queue, impediments, recent
+    activity. Drop order is the reverse of operational value: recent activity,
+    then extra impediment lines, then extra goal/dream lines, then extra queue
+    lines. The header and Ready Queue heading stay as long as the budget can
+    hold them.
+    """
+    full = _join_brief_sections([header, dreams, goals, queue, impediments, recent])
+    if max_chars is None or len(full) <= max_chars:
+        return full
+
+    recent = []
+    dreams = list(dreams)
+    goals = list(goals)
+    queue = list(queue)
+    impediments = list(impediments)
+
+    def current_text():
+        return _join_brief_sections(
+            [header, dreams, goals, queue, impediments, recent]
+        )
+
+    def fits_with_mark(text):
+        if not text:
+            return len(_BRIEF_TRUNCATION_MARK) <= max_chars
+        return len(text) + 1 + len(_BRIEF_TRUNCATION_MARK) <= max_chars
+
+    if fits_with_mark(current_text()):
+        return _emit_truncated_brief(current_text(), max_chars)
+
+    # Drop lower-value body lines before touching the ready queue.
+    drop_targets = [impediments, goals, dreams]
+    for section in drop_targets:
+        while section and not fits_with_mark(current_text()):
+            section[:] = _drop_last_section_item(section)
+
+    queue_heading = _section_heading_size(queue)
+    while len(queue) > queue_heading and not fits_with_mark(current_text()):
+        queue[:] = queue[:-1]
+
+    text = current_text()
+    if fits_with_mark(text):
+        return _emit_truncated_brief(text, max_chars)
+
+    # Last resort: keep the atlas header and Ready Queue heading if they fit,
+    # then hard-cap whatever remains so the budget is never exceeded.
+    preserved = list(header)
+    if queue:
+        preserved.extend(queue[:queue_heading])
+    return _hard_cap_brief(_join_brief_sections([preserved]), max_chars)
+
+
+def _truncate_entity_brief(text, max_chars):
+    """Fit a Dream/Goal/Task brief into *max_chars*, keeping the title line."""
+    if max_chars is None or len(text) <= max_chars:
+        return text
+
+    lines = text.split("\n")
+    title = lines[0] if lines else ""
+    body = lines[1:]
+
+    def current_text():
+        if body:
+            return title + "\n" + "\n".join(body)
+        return title
+
+    def fits_with_mark(candidate):
+        if not candidate:
+            return len(_BRIEF_TRUNCATION_MARK) <= max_chars
+        return len(candidate) + 1 + len(_BRIEF_TRUNCATION_MARK) <= max_chars
+
+    while body and not fits_with_mark(current_text()):
+        body.pop()
+
+    candidate = current_text()
+    if fits_with_mark(candidate):
+        return _emit_truncated_brief(candidate, max_chars)
+    return _hard_cap_brief(title, max_chars)
+
+
 def render_atlas_brief(
     atlas,
     *,
@@ -525,15 +681,22 @@ def render_atlas_brief(
     goal_id=None,
     queue_limit=5,
     recent_limit=5,
+    max_chars=None,
 ):
-    """Render a compact, high-signal Markdown situational briefing."""
+    """Render a compact, high-signal Markdown situational briefing.
+
+    ``max_chars`` optionally imposes a hard character budget. When the full
+    brief would exceed that budget, lower-value sections are dropped first so
+    the ready queue stays visible whenever the budget can hold it.
+    """
+    _validate_max_chars(max_chars)
     if goal_id is not None and goal_id not in atlas._goals:
         raise KeyError(f"No goal with id {goal_id!r}")
     if dream_id is not None and dream_id not in atlas._dreams:
         raise KeyError(f"No dream with id {dream_id!r}")
 
     title = atlas.name or "Untitled Atlas"
-    lines = [f"# Atlas: {title}"]
+    header = [f"# Atlas: {title}"]
 
     dreams = [d for d in atlas._dreams.values() if not d.archived]
     if dream_id is not None:
@@ -570,43 +733,42 @@ def render_atlas_brief(
     stat_parts.append(f"{len(goals)} goals")
     stat_parts.append(f"{len(tasks)} tasks")
     stat_parts.append(f"{len(blocked_tasks)} blocked")
-    lines.append(f"Scope: {', '.join(stat_parts)}")
+    header.append(f"Scope: {', '.join(stat_parts)}")
 
+    dream_lines = []
     if dreams:
-        lines.append("")
-        lines.append("## Dreams")
+        dream_lines = ["", "## Dreams"]
         for d in dreams:
             dp = d.progress()
             stall_tag = (
                 f" [STALLED: {dp['stall_reason']}]" if dp["stalled"] else ""
             )
             wave = dp["active_wave"]
-            lines.append(
+            dream_lines.append(
                 f"- {d.id} [{d.status.upper()} | {d.priority}] {d.title}"
                 f" - goals: {dp['achieved_goal_count']} achieved, "
                 f"{dp['active_goal_count']} active; "
                 f"wave: {wave['done_count']}/{wave['task_count']} done{stall_tag}"
             )
 
+    goal_lines = []
     active_or_proposed_goals = [
         g for g in goals if g.status in ("active", "proposed", "paused")
     ]
     if active_or_proposed_goals:
-        lines.append("")
-        lines.append("## Goals")
+        goal_lines = ["", "## Goals"]
         for g in active_or_proposed_goals:
             gp = g.progress()
             pct = f"{gp['done_ratio']:.0%}"
             blk = f", {gp['blocked_count']} blocked" if gp["blocked_count"] else ""
-            lines.append(
+            goal_lines.append(
                 f"- {g.id} [{g.status.upper()} | {g.priority}] {g.title}"
                 f" ({gp['done_count']}/{gp['task_count']} done, {pct}{blk})"
             )
 
-    lines.append("")
-    lines.append("## Ready Queue")
+    queue_lines = ["", "## Ready Queue"]
     if not ready_queue:
-        lines.append("- (no actionable unblocked leaf tasks)")
+        queue_lines.append("- (no actionable unblocked leaf tasks)")
     else:
         for idx, item in enumerate(ready_queue, 1):
             badge = _format_priority_badge(item)
@@ -621,14 +783,14 @@ def render_atlas_brief(
                 first_goal = atlas._goals.get(item["goal_ids"][0])
                 if first_goal is not None:
                     goal_ref = f" -> Goal: {first_goal.title}"
-            lines.append(
+            queue_lines.append(
                 f"{idx}. [{badge} | {item['stage']}{unblocks}{owner}] "
                 f"{item['id']}: {item['title']}{goal_ref}"
             )
 
+    impediment_lines = []
     if blocked_tasks:
-        lines.append("")
-        lines.append("## Impediments")
+        impediment_lines = ["", "## Impediments"]
         for bt in blocked_tasks:
             reasons = []
             if bt.is_held:
@@ -637,10 +799,11 @@ def render_atlas_brief(
             if prereqs:
                 prereq_desc = ", ".join(f"{p.id} ({p.title})" for p in prereqs)
                 reasons.append(f"waiting on {prereq_desc}")
-            lines.append(
+            impediment_lines.append(
                 f"- {bt.id} [{bt.priority}] {bt.title} - {'; '.join(reasons)}"
             )
 
+    recent_lines = []
     if recent_limit:
         if dream_id is not None or goal_id is not None:
             scope_ids = (
@@ -656,18 +819,26 @@ def render_atlas_brief(
         else:
             recent_events = atlas.get_events(limit=recent_limit)
         if recent_events:
-            lines.append("")
-            lines.append("## Recent Activity")
+            recent_lines = ["", "## Recent Activity"]
             for ev in recent_events:
                 who = f" by {ev.actor}" if ev.actor else ""
                 why = f" - {ev.reason}" if ev.reason else ""
-                lines.append(f"- {ev.event_type} on {ev.entity_id}{who}{why}")
+                recent_lines.append(f"- {ev.event_type} on {ev.entity_id}{who}{why}")
 
-    return "\n".join(lines)
+    return _truncate_atlas_brief(
+        header,
+        dream_lines,
+        goal_lines,
+        queue_lines,
+        impediment_lines,
+        recent_lines,
+        max_chars,
+    )
 
 
-def render_dream_brief(dream):
+def render_dream_brief(dream, *, max_chars=None):
     """Render a compact Markdown briefing for a single Dream."""
+    _validate_max_chars(max_chars)
     prog = dream.progress()
     stall_str = f" | STALLED ({prog['stall_reason']})" if prog["stalled"] else ""
     lines = [
@@ -702,11 +873,12 @@ def render_dream_brief(dream):
     if dream._notes:
         lines.append("")
         lines.append(f"Latest note: {dream._notes[-1]['text']}")
-    return "\n".join(lines)
+    return _truncate_entity_brief("\n".join(lines), max_chars)
 
 
-def render_goal_brief(goal):
+def render_goal_brief(goal, *, max_chars=None):
     """Render a compact Markdown briefing for a single Goal."""
+    _validate_max_chars(max_chars)
     prog = goal.progress()
     lines = [
         f"# Goal {goal.id}: {goal.title}",
@@ -724,8 +896,9 @@ def render_goal_brief(goal):
     if goal.criteria:
         lines.append("")
         lines.append("## Criteria")
-        for c in goal.criteria:
-            lines.append(f"- {c}")
+        for record in goal.criterion_verdicts:
+            evidence = f" ({record['evidence']})" if record["evidence"] else ""
+            lines.append(f"- [{record['status']}] {record['criterion']}{evidence}")
     if goal.outcome:
         lines.append(f"Outcome: {goal.outcome}")
 
@@ -736,16 +909,18 @@ def render_goal_brief(goal):
         for t in tasks:
             blk = " [BLOCKED]" if t.is_blocked else ""
             lines.append(f"- {t.id} [{t.stage} | {t.priority}]{blk} {t.title}")
-    return "\n".join(lines)
+    return _truncate_entity_brief("\n".join(lines), max_chars)
 
 
-def render_task_brief(task):
+def render_task_brief(task, *, max_chars=None):
     """Render a compact Markdown briefing for a single Task (including upstream receipts)."""
+    _validate_max_chars(max_chars)
     blocked_flag = " | BLOCKED" if task.is_blocked else ""
     owner_flag = f" | Owner: {task.owner}" if task.owner else ""
+    claimed_flag = f" | Claimed: {task.claimed_at}" if task.claimed_at else ""
     lines = [
         f"# Task {task.id}: {task.title}",
-        f"Stage: {task.stage} | Priority: {task.priority}{blocked_flag}{owner_flag}",
+        f"Stage: {task.stage} | Priority: {task.priority}{blocked_flag}{owner_flag}{claimed_flag}",
     ]
 
     did = task.effective_dream_id
@@ -800,4 +975,4 @@ def render_task_brief(task):
     if task._notes:
         lines.append("")
         lines.append(f"Latest note: {task._notes[-1]['text']}")
-    return "\n".join(lines)
+    return _truncate_entity_brief("\n".join(lines), max_chars)
