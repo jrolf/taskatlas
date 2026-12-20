@@ -44,6 +44,8 @@ class TestFullRoundTripAndAtomicSave:
         rt2 = restored.get_task(t2.id)
         assert rt1.result["artifacts"] == ["taskatlas/_atlas.py"]
         assert rt2.owner == "agent:builder"
+        assert rt2.claimed_at is not None
+        assert restored.generation == 1
         assert rt2.hold_reason == "Awaiting edge-case review"
         assert rt2.dependencies() == [rt1]
         assert len(restored.get_events()) == len(atlas.get_events())
@@ -57,7 +59,9 @@ class TestFullRoundTripAndAtomicSave:
         path = tmp_path / "atlas.json"
         good.save(path)
 
-        bad = ta.Atlas("Corrupt Meta")
+        # Same generation as the file on disk, so CAS allows the write attempt
+        # and the failure comes from JSON encoding rather than a stale copy.
+        bad = good.copy()
         bad._meta["unserializable"] = object()
 
         with pytest.raises(TypeError):
@@ -66,7 +70,37 @@ class TestFullRoundTripAndAtomicSave:
         # Previous file on disk remains completely intact and valid JSON!
         recovered = ta.Atlas.load(path)
         assert recovered.name == "Safe"
+        assert recovered.generation == 1
         assert len(recovered.get_goals()) == 1
+
+    def test_stale_save_refuses_to_overwrite_newer_generation(self, tmp_path):
+        atlas = ta.Atlas("CAS")
+        atlas.add_goal("Original")
+        path = tmp_path / "atlas.json"
+        atlas.save(path)
+
+        stale = ta.Atlas.load(path)
+        fresh = ta.Atlas.load(path)
+        fresh.add_goal("Winner")
+        fresh.save(path)
+
+        stale.add_goal("Loser")
+        with pytest.raises(RuntimeError, match="stale"):
+            stale.save(path)
+
+        recovered = ta.Atlas.load(path)
+        assert recovered.generation == 2
+        titles = sorted(goal.title for goal in recovered.get_goals())
+        assert titles == ["Original", "Winner"]
+
+    def test_missing_generation_defaults_to_zero(self):
+        atlas = ta.Atlas.from_dict({
+            "version": "0.3.0",
+            "name": "No Generation",
+            "goals": {},
+            "tasks": {},
+        })
+        assert atlas.generation == 0
 
 
 class TestIntegrityValidationAndLegacyMigration:

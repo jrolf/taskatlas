@@ -8,6 +8,7 @@ from taskatlas._base import (
     _entity_stub,
     _parse_options,
     _WorkItem,
+    synchronize_entity_methods,
 )
 from taskatlas._types import DREAM_STATUSES, TERMINAL_TASK_STAGES
 
@@ -359,11 +360,15 @@ class Dream(_WorkItem):
         })
         return ctx
 
-    def brief(self):
-        """Render a token-tight Markdown briefing for this Dream."""
+    def brief(self, *, max_chars=None):
+        """Render a token-tight Markdown briefing for this Dream.
+
+        ``max_chars`` optionally caps the rendered size. The default remains
+        unlimited so existing callers keep the full briefing.
+        """
         from taskatlas._views import render_dream_brief
 
-        return render_dream_brief(self)
+        return render_dream_brief(self, max_chars=max_chars)
 
     # ------------------------------------------------------------------
     # Serialization
@@ -400,3 +405,6 @@ class Dream(_WorkItem):
         dream._goal_ids = list(data.get("goal_ids", []))
         dream._base_load(data)
         return dream
+
+
+synchronize_entity_methods(Dream)

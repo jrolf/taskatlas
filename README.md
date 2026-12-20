@@ -16,11 +16,11 @@ A lean, zero-dependency Python engine for long-horizon intentionality: **Dreams*
 An **Atlas** is the navigable world and factory for three horizons of intentionality:
 
 - **Dreams** *(optional)* - enduring open-world visions and north stars (`seed`, `active`, `dormant`, `realized`, `abandoned`), evaluated by milestone momentum and stall detection rather than a fake completion percentage.
-- **Goals** - convergent, falsifiable outcomes (`proposed`, `active`, `paused`, `achieved`, `abandoned`) with verifiable acceptance `criteria` and `outcome` summaries.
-- **Tasks** - executable work units (`inbox`, `ready`, `active`, `review`, `done`, `canceled`) with non-destructive external holds (`hold()`), multi-agent ownership (`claim()`), and structured completion receipts (`complete()`).
+- **Goals** - convergent, falsifiable outcomes (`proposed`, `active`, `paused`, `achieved`, `abandoned`) with verifiable acceptance `criteria`, additive `open` / `passed` / `failed` verdicts, and `outcome` summaries.
+- **Tasks** - executable work units (`inbox`, `ready`, `active`, `review`, `done`, `canceled`) with non-destructive external holds (`hold()`), multi-agent ownership (`claim()` / `claimed_at`), and structured completion receipts (`complete()`).
 - **Causal & Contextual Links** - acyclic `depends_on` prerequisites (plus `.blocks()`), `relates_to`, and `derived_from`.
 - **Single-Store History & Deltas** - immutable `Event` audit trails with `actor` provenance, cursor tailing (`events_since()`), snapshot `diff()`, and safe archival `compact()`.
-- **Agent-Native Orientation & Tools** - critical-path `queue()`, hydrated neighborhood `context()`, token-tight Markdown `brief()`, and portable JSON-Schema tools (`tool_schemas()`, `dispatch()`, `as_tools()`).
+- **Agent-Native Orientation & Tools** - critical-path `queue()`, `claim_next()`, hydrated neighborhood `context()`, token-tight Markdown `brief()`, and portable JSON-Schema tools (`tool_schemas()`, `dispatch()`, `as_tools()`).
 
 ---
 
@@ -90,8 +90,10 @@ print(ctx["satisfied_dependencies"][0]["result"]["artifacts"])
 
 # Render a token-tight Markdown briefing for a human or LLM prompt
 print(atlas.brief())
+print(atlas.brief(max_chars=1200))  # optional hard cap for prompt-tail injection
 
-# Atomic JSON persistence (temp-file + fsync + os.replace)
+# Atomic JSON persistence (temp-file + fsync + os.replace) with generation CAS.
+# A stale in-memory copy is refused rather than silently overwriting a newer file.
 atlas.save("project.json")
 restored = ta.Atlas.load("project.json")
 ```
@@ -132,8 +134,16 @@ checkpoint = atlas.cursor
 
 with atlas.as_actor("agent:worker-1"):
     jwt.claim(move_active=True)
+    print(jwt.claimed_at)  # claim timestamp; not a lease
     jwt.note("Selected EdDSA keys.")
     jwt.complete("Verifier passing 28 unit tests.", artifacts=["src/jwt.py"])
+
+api.add_criterion("JWT verifier covered by unit tests")
+api.set_criterion_verdict(
+    "JWT verifier covered by unit tests",
+    "passed",
+    evidence="28 unit tests passing",
+)
 
 # Tail events chronologically since a cursor or timestamp
 for ev in atlas.events_since(checkpoint):
@@ -164,10 +174,10 @@ receipt = atlas.dispatch("atlas_orient", {"format": "brief"}, actor="agent:plann
 ```
 taskatlas/
 ├── __init__.py     # Public API: Atlas, Dream, Goal, Task, Link, Event
-├── _atlas.py       # Atlas root factory, single event store, diffs, compaction, atomic I/O
+├── _atlas.py       # Atlas root factory, event store, diffs, compaction, generation CAS I/O
 ├── _dream.py       # Optional Dream horizon, milestone momentum, stall detection
-├── _goal.py        # Convergent Goal model, criteria, outcomes, transitive progress
-├── _task.py        # Executable Task model, receipts, holds, worker claims
+├── _goal.py        # Convergent Goal model, criteria, verdicts, outcomes, progress
+├── _task.py        # Executable Task model, receipts, holds, worker claims, claimed_at
 ├── _base.py        # Bound _WorkItem and _CausalWorkItem physics
 ├── _link.py        # Immutable Link model (depends_on, relates_to, derived_from)
 ├── _event.py       # Immutable Event model with actor provenance

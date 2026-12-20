@@ -75,6 +75,9 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
+# Atlas save lock files created beside persisted JSON
+*.json.lock
+
 # OS
 .DS_Store
 

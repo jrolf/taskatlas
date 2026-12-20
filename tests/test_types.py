@@ -1,6 +1,7 @@
 """Tests for lifecycle constants, canonical link kinds, and sentinels."""
 
 from taskatlas._types import (
+    CRITERION_VERDICTS,
     DREAM_STATUSES,
     GOAL_STATUSES,
     LINK_KINDS,
@@ -28,6 +29,13 @@ class TestLifecycleVocabularies:
             "paused",
             "achieved",
             "abandoned",
+        )
+
+    def test_criterion_verdicts(self):
+        assert CRITERION_VERDICTS == (
+            "open",
+            "passed",
+            "failed",
         )
 
     def test_task_stages_separate_from_blockage_and_archival(self):

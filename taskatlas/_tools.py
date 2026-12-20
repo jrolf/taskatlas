@@ -38,6 +38,13 @@ _TOOL_SCHEMAS = (
                     "type": "integer",
                     "description": "Max ready tasks to include (default 5).",
                 },
+                "max_chars": {
+                    "type": "integer",
+                    "description": (
+                        "Optional hard character budget for Markdown briefs. "
+                        "Ignored when format is 'structured'."
+                    ),
+                },
             },
             "required": [],
         },
@@ -381,6 +388,7 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
             dream_id = args.get("dream_id")
             goal_id = args.get("goal_id")
             q_limit = args.get("queue_limit", 5)
+            max_chars = args.get("max_chars")
             if fmt == "brief":
                 return _ok(
                     tool_name,
@@ -389,6 +397,7 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                             dream_id=dream_id,
                             goal_id=goal_id,
                             queue_limit=q_limit,
+                            max_chars=max_chars,
                         )
                     },
                 )

@@ -76,6 +76,11 @@ class TestAgentToolSeam:
         assert orient["result"]["queue"][0]["id"] == t1_id
         assert orient["result"]["queue"][0]["effective_priority"] == "urgent"
 
+        capped = bound["atlas_orient"]({"format": "brief", "max_chars": 180})
+        assert capped["ok"] is True
+        assert len(capped["result"]["brief"]) <= 180
+        assert "## Ready Queue" in capped["result"]["brief"]
+
         # 4. Claim, note, and complete t1 with artifacts
         bound["atlas_update_task"]({
             "task_id": t1_id,

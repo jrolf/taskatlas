@@ -8,7 +8,7 @@ Every meaningful mutation in `taskatlas` generates an immutable `Event` automati
 
 Events are stored once on `Atlas` and indexed per entity in O(1) memory, so `entity.history()` and `atlas.get_events(entity_id=...)` always agree without duplicating events in serialized JSON.
 
-Use `atlas.as_actor(...)` (or per-call `actor=...`) to attribute changes across humans and specialized agents:
+Use `atlas.as_actor(...)` (or per-call `actor=...`) to attribute changes across humans and specialized agents. The overlay is context-local, so overlapping `with atlas.as_actor(...)` blocks in different threads keep their own actor:
 
 ```python
 import taskatlas as ta

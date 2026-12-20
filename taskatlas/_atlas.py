@@ -1,11 +1,15 @@
 """Atlas - the root container, factory, single event store, and persistence boundary."""
 
+import contextvars
 import copy
 import json
 import os
 import tempfile
+import threading
+import time
 import warnings
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from types import MappingProxyType
 
@@ -19,6 +23,104 @@ from taskatlas._link import Link
 from taskatlas._task import Task
 
 _SCHEMA_VERSION = "0.3.0"
+
+# Sentinel so a ContextVar overlay can distinguish "no as_actor() block" from
+# an Atlas whose durable default actor is None.
+_ACTOR_UNSET = object()
+
+# Default wait for the sibling save lock. Callers that already serialize
+# writers can leave this unchanged.
+_DEFAULT_SAVE_LOCK_TIMEOUT = 10.0
+
+
+def _lock_file_exclusive(handle):
+    """Acquire a non-blocking exclusive lock on *handle*, or raise OSError."""
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_file(handle):
+    """Release a lock previously taken by ``_lock_file_exclusive``."""
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path, timeout=_DEFAULT_SAVE_LOCK_TIMEOUT):
+    """Hold an exclusive stdlib lock beside an Atlas JSON file.
+
+    The lock serializes compare-and-swap saves across processes. It does not
+    replace the generation check: a waiter still has to reload if the winner
+    wrote a newer generation.
+    """
+    if timeout is None or timeout < 0:
+        raise ValueError("lock timeout must be a non-negative number of seconds")
+
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    # msvcrt.locking() needs at least one byte in the file.
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write("0")
+        handle.flush()
+    handle.seek(0)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                _lock_file_exclusive(handle)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for Atlas save lock {str(lock_path)!r}"
+                    ) from None
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            _unlock_file(handle)
+        except OSError:
+            pass
+        handle.close()
+
+
+def _coerce_generation(value):
+    """Return a non-negative integer generation, defaulting missing values to 0."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("Atlas generation must be a non-negative integer")
+    return value
+
+
+def _read_disk_generation(path):
+    """Return the generation stored in *path*, or 0 when the file is absent."""
+    target = Path(path)
+    if not target.exists():
+        return 0
+    with open(target, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Invalid atlas data: expected dict, got {type(payload).__name__}"
+        )
+    return _coerce_generation(payload.get("generation", 0))
 
 
 def _parse_atlas_options(first, kwargs):
@@ -117,7 +219,14 @@ class Atlas:
         now = _now()
         self._name = name
         self._meta = copy.deepcopy(raw_meta)
-        self._active_actor = actor
+        # Durable default actor for this Atlas. Temporary as_actor() overlays
+        # live in a per-instance ContextVar so threads and nested contexts do
+        # not clobber each other.
+        self._default_actor = actor
+        self._actor_override = contextvars.ContextVar(
+            f"taskatlas_actor_{id(self)}",
+            default=_ACTOR_UNSET,
+        )
         self._created_at = opts.get("created_at") or now
         self._updated_at = opts.get("updated_at") or self._created_at
 
@@ -128,6 +237,12 @@ class Atlas:
         self._events = []
         self._event_ids = set()
         self._events_by_entity = {}
+        # In-process mutations and consistent reads share one reentrant lock.
+        # Cross-process writers are handled separately by save() generation CAS.
+        self._lock = threading.RLock()
+        # Generation advances only after a successful save. Load restores the
+        # on-disk value so a later save can refuse a stale in-memory copy.
+        self._generation = 0
 
     # ------------------------------------------------------------------
     # Metadata, actor provenance, and copy
@@ -139,10 +254,11 @@ class Atlas:
 
     @name.setter
     def name(self, value):
-        if not isinstance(value, str):
-            raise TypeError("Atlas name must be a string")
-        self._name = value
-        self._updated_at = _now()
+        with self._lock:
+            if not isinstance(value, str):
+                raise TypeError("Atlas name must be a string")
+            self._name = value
+            self._updated_at = _now()
 
     @property
     def meta(self):
@@ -162,20 +278,32 @@ class Atlas:
 
     @property
     def actor(self):
-        """Currently active default actor stamped onto mutations, or None."""
-        return self._active_actor
+        """Currently active actor stamped onto mutations, or None.
+
+        Inside ``as_actor()``, this is the context-local overlay. Outside any
+        overlay, it is the durable default supplied at construction.
+        """
+        overlay = self._actor_override.get()
+        if overlay is _ACTOR_UNSET:
+            return self._default_actor
+        return overlay
 
     @contextmanager
     def as_actor(self, actor):
-        """Temporarily stamp mutations and notes with *actor* inside a ``with`` block."""
+        """Temporarily stamp mutations and notes with *actor* inside a ``with`` block.
+
+        The overlay is stored in a ``contextvars.ContextVar`` owned by this
+        Atlas, so overlapping ``with`` blocks in different threads or async
+        contexts keep their own actor. Nested blocks restore the previous
+        overlay on exit.
+        """
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("as_actor() requires a non-empty actor string")
-        previous = self._active_actor
-        self._active_actor = actor
+        token = self._actor_override.set(actor)
         try:
             yield self
         finally:
-            self._active_actor = previous
+            self._actor_override.reset(token)
 
     @property
     def created_at(self):
@@ -184,6 +312,11 @@ class Atlas:
     @property
     def updated_at(self):
         return self._updated_at
+
+    @property
+    def generation(self):
+        """Monotonic save generation restored from disk, or 0 before the first save."""
+        return self._generation
 
     def copy(self):
         """Return an independent deep copy of this Atlas via clean round-trip."""
@@ -567,6 +700,7 @@ class Atlas:
                     "status",
                     "priority",
                     "criteria",
+                    "criterion_verdicts",
                     "outcome",
                     "hold_reason",
                     "archived",
@@ -601,6 +735,7 @@ class Atlas:
                     "stage",
                     "priority",
                     "owner",
+                    "claimed_at",
                     "hold_reason",
                     "archived",
                     "result",
@@ -861,7 +996,7 @@ class Atlas:
             "trimmed_events": trimmed_events,
         }
         if any(report.values()):
-            resolved_actor = actor if actor is not None else self._active_actor
+            resolved_actor = actor if actor is not None else self.actor
             ev = Event(
                 event_type="atlas_compacted",
                 entity_id="atlas",
@@ -918,8 +1053,21 @@ class Atlas:
 
         return render_summary(self)
 
-    def brief(self, *, dream_id=None, goal_id=None, queue_limit=5, recent_limit=5):
-        """Render a token-tight Markdown situational briefing for humans or LLMs."""
+    def brief(
+        self,
+        *,
+        dream_id=None,
+        goal_id=None,
+        queue_limit=5,
+        recent_limit=5,
+        max_chars=None,
+    ):
+        """Render a token-tight Markdown situational briefing for humans or LLMs.
+
+        ``max_chars`` optionally caps the rendered size. When set, lower-value
+        sections are dropped first so the ready queue stays visible whenever
+        the budget can hold it. The default remains unlimited.
+        """
         from taskatlas._views import render_atlas_brief
 
         return render_atlas_brief(
@@ -928,7 +1076,67 @@ class Atlas:
             goal_id=goal_id,
             queue_limit=queue_limit,
             recent_limit=recent_limit,
+            max_chars=max_chars,
         )
+
+    def claim_next(
+        self,
+        owner=None,
+        *,
+        goal_id=None,
+        dream_id=None,
+        move_active=True,
+        context_mode="full",
+        reason=None,
+        actor=None,
+    ):
+        """Claim the top ready leaf task and return its hydrated worker card.
+
+        This is the short worker path: orient with ``queue()``, take exclusive
+        ownership, and inspect context in one call. Readiness is identical to
+        ``queue(owner=worker)``, so blocked, held, review, paused, claimed-by-
+        others, and non-leaf tasks stay out.
+
+        The worker identity is resolved from ``owner``, then ``actor``, then
+        ``atlas.actor``. Returns ``None`` when the scoped queue is empty.
+        Same-owner reclaim is idempotent, matching ``Task.claim()``.
+
+        Concurrent ``claim_next()`` calls on one Atlas are serialized by the
+        Atlas lock, so two workers cannot both observe and claim the same leaf.
+        """
+        worker = owner if owner is not None else actor
+        if worker is None:
+            worker = self.actor
+        if not isinstance(worker, str) or not worker.strip():
+            raise ValueError(
+                "claim_next() requires a non-empty owner, actor, or active atlas actor"
+            )
+        if context_mode not in ("compact", "full"):
+            raise ValueError(
+                f"Invalid context mode {context_mode!r}. Must be 'compact' or 'full'"
+            )
+
+        ready = self.queue(goal_id=goal_id, dream_id=dream_id, owner=worker)
+        if not ready:
+            return None
+
+        entry = ready[0]
+        task = self.get_task(entry["id"])
+        # Stamp provenance with the explicit actor when given; otherwise the
+        # worker identity is the natural actor for this pickup.
+        claim_actor = actor if actor is not None else worker
+        task.claim(
+            worker,
+            move_active=move_active,
+            reason=reason,
+            actor=claim_actor,
+        )
+        return {
+            "id": task.id,
+            "title": task.title,
+            "queue_entry": entry,
+            "context": task.context(mode=context_mode),
+        }
 
     # ------------------------------------------------------------------
     # Zero-dependency agent tool seam (delegated to _tools)
@@ -963,53 +1171,80 @@ class Atlas:
         Events are stored once at the root ``events`` key rather than duplicated
         inside every entity record.
         """
-        return {
-            "version": _SCHEMA_VERSION,
-            "name": self._name,
-            "meta": copy.deepcopy(self._meta),
-            "created_at": self._created_at,
-            "updated_at": self._updated_at,
-            "dreams": {did: d.to_dict() for did, d in self._dreams.items()},
-            "goals": {gid: g.to_dict() for gid, g in self._goals.items()},
-            "tasks": {tid: t.to_dict() for tid, t in self._tasks.items()},
-            "links": {lid: lk.to_dict() for lid, lk in self._links.items()},
-            "events": [e.to_dict() for e in self._events],
-        }
+        with self._lock:
+            return {
+                "version": _SCHEMA_VERSION,
+                "generation": self._generation,
+                "name": self._name,
+                "meta": copy.deepcopy(self._meta),
+                "created_at": self._created_at,
+                "updated_at": self._updated_at,
+                "dreams": {did: d.to_dict() for did, d in self._dreams.items()},
+                "goals": {gid: g.to_dict() for gid, g in self._goals.items()},
+                "tasks": {tid: t.to_dict() for tid, t in self._tasks.items()},
+                "links": {lid: lk.to_dict() for lid, lk in self._links.items()},
+                "events": [e.to_dict() for e in self._events],
+            }
 
-    def save(self, path):
-        """Atomically persist the Atlas to *path* using temp-file + fsync + os.replace."""
+    def save(self, path, *, lock_timeout=_DEFAULT_SAVE_LOCK_TIMEOUT):
+        """Atomically persist the Atlas to *path*.
+
+        The write still uses temp-file + fsync + os.replace. In addition, save
+        takes a sibling exclusive lock and refuses to overwrite a newer on-disk
+        generation. Callers that lose the compare-and-swap must reload, re-apply
+        their mutations, and save again. A failed writer leaves the previous
+        file intact.
+        """
         target = Path(path)
         parent_dir = target.parent if str(target.parent) else Path(".")
         parent_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(target) + ".lock")
 
-        payload = self.to_dict()
-        serialized = json.dumps(payload, indent=2)
+        with _exclusive_file_lock(lock_path, timeout=lock_timeout):
+            with self._lock:
+                disk_generation = _read_disk_generation(target)
+                if disk_generation > self._generation:
+                    raise RuntimeError(
+                        f"Refusing to save stale Atlas to {str(target)!r}: "
+                        f"on-disk generation {disk_generation} is newer than "
+                        f"in-memory generation {self._generation}. "
+                        f"Reload before saving."
+                    )
 
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            dir=str(parent_dir),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, str(target))
-        except Exception:
-            if os.path.exists(tmp_name):
+                next_generation = self._generation + 1
+                payload = self.to_dict()
+                payload["generation"] = next_generation
+                serialized = json.dumps(payload, indent=2)
+
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    dir=str(parent_dir),
+                )
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-            raise
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(serialized)
+                        handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_name, str(target))
+                except Exception:
+                    if os.path.exists(tmp_name):
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                    raise
+                self._generation = next_generation
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, lock_timeout=_DEFAULT_SAVE_LOCK_TIMEOUT):
         """Load and validate an Atlas from a JSON file on disk."""
-        with open(path, encoding="utf-8") as handle:
-            return cls.from_dict(json.load(handle))
+        target = Path(path)
+        lock_path = Path(str(target) + ".lock")
+        with _exclusive_file_lock(lock_path, timeout=lock_timeout):
+            with open(target, encoding="utf-8") as handle:
+                return cls.from_dict(json.load(handle))
 
     @classmethod
     def from_dict(cls, payload):
@@ -1118,6 +1353,7 @@ class Atlas:
 
             atlas._events = loaded_events
             atlas._rebuild_event_index()
+            atlas._generation = _coerce_generation(payload.get("generation", 0))
             atlas._validate_integrity()
         except (KeyError, TypeError, ValueError) as exc:
             if isinstance(exc, ValueError) and str(exc).startswith("Invalid atlas data:"):
@@ -1315,3 +1551,38 @@ class Atlas:
         parts.append(f"goals={len(self._goals)}")
         parts.append(f"tasks={len(self._tasks)}")
         return f"Atlas({', '.join(parts)})"
+
+
+def _wrap_atlas_method(method):
+    """Run an Atlas instance method while holding the reentrant mutation lock."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _synchronize_atlas_methods(cls):
+    """Wrap public Atlas methods so mutations and consistent queries serialize.
+
+    ``as_actor()`` is excluded because it is a context manager: holding the
+    lock for the whole ``with`` block would let caller code deadlock another
+    thread that needs the same Atlas. ``tool_schemas()`` is static and does
+    not touch instance state. Classmethods ``load()`` and ``from_dict()``
+    construct a new Atlas rather than mutating an existing one.
+    """
+    skip = {"as_actor", "tool_schemas"}
+    for name, member in list(cls.__dict__.items()):
+        if name.startswith("_") or name in skip:
+            continue
+        if isinstance(member, (staticmethod, classmethod, property)):
+            continue
+        if not callable(member):
+            continue
+        setattr(cls, name, _wrap_atlas_method(member))
+    return cls
+
+
+_synchronize_atlas_methods(Atlas)

@@ -8,6 +8,8 @@
 
 `atlas.save(path)` writes to a sibling temporary file, flushes and calls `os.fsync()`, and swaps via POSIX-atomic `os.replace()`. If a Lambda invocation times out or a worker crashes mid-save, the prior `atlas.json` on disk is never truncated or corrupted.
 
+Save also takes a sibling `.lock` file and compares generations. Each successful save increments `atlas.generation`. If another writer already stored a newer generation, `save()` raises `RuntimeError` and leaves the newer file intact. Reload, re-apply the lost mutations, and save again. Payloads without a `generation` key load as generation `0`.
+
 `Atlas.load(path)` and `Atlas.from_dict(payload)` verify bidirectional referential integrity and DAG acyclicity on load (and seamlessly migrate legacy `0.2.0` files):
 
 ```python
@@ -25,7 +27,7 @@ restored = ta.Atlas.load("runbook.json")
 
 ## 2. Multi-Worker Coordination With `claim()` and `release()`
 
-When multiple agents pull from a shared Atlas, `claim()` prevents double-pickup and filters claimed tasks out of peer worker queues automatically:
+When multiple agents pull from a shared Atlas, `claim()` prevents double-pickup and filters claimed tasks out of peer worker queues automatically. A successful claim stamps `task.claimed_at`. That timestamp is observational only: TaskAtlas does not expire claims. Threads that share one in-memory Atlas are serialized by the Atlas lock, including `claim_next()`.
 
 ```python
 task.complete("Canary nodes drained")
@@ -39,6 +41,10 @@ atlas.get_task(w1_next["id"]).claim("agent:worker-1", move_active=True)
 # Worker 2 asks for work: t1 is automatically excluded; Worker 2 gets t2!
 w2_next = atlas.queue(owner="agent:worker-2")[0]
 assert w2_next["id"] == t2.id
+
+# Short worker path: claim the top ready leaf and receive hydrated context.
+claimed = atlas.claim_next("agent:worker-2", move_active=True)
+# claimed is None when nothing is ready; otherwise claimed['context'] is the task card.
 ```
 
 ---
