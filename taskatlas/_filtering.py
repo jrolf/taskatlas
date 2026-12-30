@@ -67,13 +67,20 @@ def _matches(item, key, value):
         return item.progress()["stalled"] == bool(value)
 
     if key == "claimed":
-        has_owner = getattr(item, "owner", None) is not None
+        live_owner = getattr(item, "owner", None)
+        if live_owner is not None and getattr(item, "claim_is_expired", None):
+            if item.claim_is_expired():
+                live_owner = None
+        has_owner = live_owner is not None
         return has_owner == bool(value)
 
     if key == "owner":
         item_owner = getattr(item, "owner", UNSET)
         if isinstance(item_owner, _Unset):
             return False
+        if item_owner is not None and getattr(item, "claim_is_expired", None):
+            if item.claim_is_expired():
+                item_owner = None
         many = _as_collection(value)
         if many is not None:
             return item_owner in many
@@ -100,25 +107,30 @@ def _matches(item, key, value):
         eff_goals = set(item.effective_goal_ids)
         many = _as_collection(value)
         if many is not None:
-            return bool(eff_goals & many)
+            resolved = {item._atlas._canonical_entity_id(v) for v in many}
+            return bool(eff_goals & resolved)
         if value is None:
             return len(eff_goals) == 0
-        return value in eff_goals
+        return item._atlas._canonical_entity_id(value) in eff_goals
 
     if key == "dream_id":
         many = _as_collection(value)
         if item._entity_type == "goal":
             did = item.effective_dream_id
             if many is not None:
-                return did in many
-            return did == value
+                resolved = {item._atlas._canonical_entity_id(v) for v in many}
+                return did in resolved
+            if value is None:
+                return did is None
+            return did == item._atlas._canonical_entity_id(value)
         if item._entity_type == "task":
             dids = set(item.effective_dream_ids)
             if many is not None:
-                return bool(dids & many)
+                resolved = {item._atlas._canonical_entity_id(v) for v in many}
+                return bool(dids & resolved)
             if value is None:
                 return len(dids) == 0
-            return value in dids
+            return item._atlas._canonical_entity_id(value) in dids
         return False
 
     if key == "parent_id":
@@ -130,14 +142,18 @@ def _matches(item, key, value):
             return False
         many = _as_collection(value)
         if many is not None:
-            return pid in many
-        return pid == value
+            resolved = {item._atlas._canonical_entity_id(v) for v in many}
+            return pid in resolved
+        if value is None:
+            return pid is None
+        return pid == item._atlas._canonical_entity_id(value)
 
     if key == "linked_to":
         targets = _as_collection(value) or {value}
+        resolved = {item._atlas._canonical_entity_id(v) for v in targets}
         for lk in item.get_links():
             other_id = lk.target_id if lk.source_id == item.id else lk.source_id
-            if other_id in targets:
+            if other_id in resolved:
                 return True
         return False
 
@@ -145,6 +161,17 @@ def _matches(item, key, value):
         if not callable(value):
             raise TypeError("where filter must be a callable predicate")
         return bool(value(item))
+
+    if key == "id":
+        canonical = item._atlas._canonical_entity_id(value) if isinstance(value, str) else value
+        many = _as_collection(value)
+        if many is not None:
+            resolved = {
+                item._atlas._canonical_entity_id(v) if isinstance(v, str) else v
+                for v in many
+            }
+            return item.id in resolved or item.alias in many
+        return item.id == canonical or item.alias == value
 
     attr_val = getattr(item, key, UNSET)
     if isinstance(attr_val, _Unset):

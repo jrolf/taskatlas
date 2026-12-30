@@ -74,3 +74,15 @@ print(delta["task_changes"])
 ```
 
 `diff()` also surfaces `"newly_unblocked_tasks"` and `"newly_blocked_tasks"` so coordinators immediately see what downstream work opened up during a run.
+
+## 4. Reconciling a Copied Atlas With `atlas.merge()`
+
+`copy()` and `diff()` preview isolated work. `merge()` applies it. If the parent Atlas has not appended events since the copy, merge takes the fast path and adopts the child. If the parent also moved, pass `base=` from the snapshot taken at copy time. Notes and events union. Conflicting terminal states, claims, or scalar edits raise `ValueError` instead of last-write-win.
+
+```python
+base = atlas.copy()
+child = atlas.copy()
+child.get_task(followup.id).complete("Regression threshold enforced at 25ms.")
+print(atlas.diff(child)["newly_unblocked_tasks"])
+atlas.merge(child)  # parent stayed idle, so base is optional
+```

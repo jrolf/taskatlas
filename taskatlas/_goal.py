@@ -126,7 +126,8 @@ class Goal(_CausalWorkItem):
         self._task_ids = []
         self._criteria = criteria
         # Verdicts sit beside the string criteria. Missing records mean "open".
-        # achieve() still ignores these records so existing callers keep working.
+        # achieve() consults these records and refuses unmet criteria unless
+        # the caller passes force=True.
         self._criterion_verdicts = {
             text: _empty_criterion_verdict() for text in criteria
         }
@@ -153,8 +154,38 @@ class Goal(_CausalWorkItem):
             "use set_status(status, reason=...), achieve(...), or abandon(...)"
         )
 
-    def set_status(self, status, reason=None, *, outcome=None, actor=None):
-        """Transition this Goal's status and emit ``goal_status_changed``."""
+    def unmet_criteria(self):
+        """Return criterion strings whose verdict is not ``passed``.
+
+        Goals with no criteria return an empty list. Task completion ratio is
+        intentionally separate: a Goal can have every task done and still have
+        an open or failed criterion, or the reverse during a partial landing.
+        """
+        unmet = []
+        for text in self._criteria:
+            record = self._criterion_verdicts.get(text) or _empty_criterion_verdict()
+            if record["status"] != "passed":
+                unmet.append(text)
+        return unmet
+
+    def _require_passed_criteria(self, *, force=False):
+        """Refuse achievement while any criterion is open or failed."""
+        if force:
+            return
+        unmet = self.unmet_criteria()
+        if unmet:
+            raise ValueError(
+                f"Cannot achieve Goal {self._id!r} while criteria remain unmet: "
+                f"{unmet}. Pass force=True to override with outside evidence."
+            )
+
+    def set_status(self, status, reason=None, *, outcome=None, actor=None, force=False):
+        """Transition this Goal's status and emit ``goal_status_changed``.
+
+        Moving to ``achieved`` requires every criterion verdict to be
+        ``passed``. Pass ``force=True`` when a human or harness has outside
+        evidence that the Goal is done anyway.
+        """
         if status not in GOAL_STATUSES:
             raise ValueError(
                 f"Invalid goal status {status!r}. "
@@ -164,6 +195,9 @@ class Goal(_CausalWorkItem):
             if not isinstance(outcome, str):
                 raise TypeError("outcome must be a string")
             self._outcome = outcome
+
+        if status == "achieved" and self._status != "achieved":
+            self._require_passed_criteria(force=force)
 
         if self._status == status and outcome is None:
             return
@@ -178,14 +212,20 @@ class Goal(_CausalWorkItem):
             event_data["outcome"] = outcome
         self._emit("goal_status_changed", reason=reason, actor=actor, **event_data)
 
-    def achieve(self, outcome="", *, reason=None, archive=False, actor=None):
-        """Mark this Goal as ``achieved`` with an optional outcome summary."""
+    def achieve(self, outcome="", *, reason=None, archive=False, actor=None, force=False):
+        """Mark this Goal as ``achieved`` with an optional outcome summary.
+
+        Every criterion must have a ``passed`` verdict. Goals with no criteria
+        can still be achieved. Pass ``force=True`` to override with outside
+        evidence.
+        """
         effective_reason = reason or outcome or "Goal achieved"
         self.set_status(
             "achieved",
             reason=effective_reason,
             outcome=outcome if outcome else None,
             actor=actor,
+            force=force,
         )
         if archive:
             self.archive(reason=effective_reason, actor=actor)
@@ -252,8 +292,8 @@ class Goal(_CausalWorkItem):
     def set_criterion_verdict(self, text, status, *, evidence=None, actor=None):
         """Record an ``open``, ``passed``, or ``failed`` verdict for one criterion.
 
-        This is additive bookkeeping. ``achieve()`` does not consult verdicts,
-        so a Goal can still be marked achieved while criteria remain open.
+        ``achieve()`` requires every criterion to be ``passed`` unless the
+        caller supplies ``force=True``.
         """
         if text not in self._criteria:
             raise ValueError(f"Criterion {text!r} not present on {self._id!r}")
@@ -439,12 +479,8 @@ class Goal(_CausalWorkItem):
 
     def detach_goal(self, goal_or_id, *, reason=None, actor=None):
         """Detach a direct subgoal from this Goal without deleting it."""
-        if isinstance(goal_or_id, str):
-            cid = goal_or_id
-            child = self._atlas._goals.get(cid)
-        else:
-            child = self._atlas._resolve_goal(goal_or_id)
-            cid = child.id
+        child = self._atlas._resolve_goal(goal_or_id)
+        cid = child.id
 
         if cid not in self._child_goal_ids:
             return
@@ -505,12 +541,8 @@ class Goal(_CausalWorkItem):
 
     def detach_task(self, task_or_id, *, reason=None, actor=None):
         """Detach a Task from this Goal without deleting the Task."""
-        if isinstance(task_or_id, str):
-            tid = task_or_id
-            task = self._atlas._tasks.get(tid)
-        else:
-            task = self._atlas._resolve_task(task_or_id)
-            tid = task.id
+        task = self._atlas._resolve_task(task_or_id)
+        tid = task.id
 
         if tid not in self._task_ids:
             return
@@ -765,6 +797,7 @@ class Goal(_CausalWorkItem):
             atlas,
             {
                 "id": data["id"],
+                "alias": data.get("alias"),
                 "title": data.get("title") or "Untitled Goal",
                 "summary": data.get("summary", ""),
                 "status": data.get("status", "proposed"),

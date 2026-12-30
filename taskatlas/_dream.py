@@ -158,12 +158,8 @@ class Dream(_WorkItem):
 
     def detach_goal(self, goal_or_id, *, reason=None, actor=None):
         """Detach a Goal from this Dream without deleting the Goal."""
-        if isinstance(goal_or_id, str):
-            gid = goal_or_id
-            goal = self._atlas._goals.get(gid)
-        else:
-            goal = self._atlas._resolve_goal(goal_or_id)
-            gid = goal.id
+        goal = self._atlas._resolve_goal(goal_or_id)
+        gid = goal.id
 
         if gid not in self._goal_ids:
             return
@@ -389,6 +385,7 @@ class Dream(_WorkItem):
             atlas,
             {
                 "id": data["id"],
+                "alias": data.get("alias"),
                 "title": data.get("title") or "Untitled Dream",
                 "summary": data.get("summary", ""),
                 "vision": data.get("vision", ""),

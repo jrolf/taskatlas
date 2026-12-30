@@ -114,6 +114,90 @@ class TestWorkerClaims:
         task.complete("Indexed 10k docs")
         assert task.owner is None
         assert task.claimed_at is None
+        assert task.claim_expires_at is None
+
+    def test_optional_lease_expires_and_can_be_reclaimed(self):
+        atlas = ta.Atlas("Leases")
+        task = atlas.add_task("Fragile worker job", stage="ready")
+        task.claim("agent:crashed", lease_seconds=30)
+        assert task.owner == "agent:crashed"
+        assert task.claim_expires_at is not None
+        assert task.claim_is_expired() is False
+
+        with pytest.raises(ValueError, match="already claimed"):
+            task.claim("agent:rescuer")
+
+        # Force expiry without sleeping so the test stays deterministic.
+        task._claim_expires_at = "2000-01-01T00:00:00+00:00"
+        assert task.claim_is_expired() is True
+        assert atlas.queue()[0]["id"] == task.id
+
+        task.claim("agent:rescuer", lease_seconds=30)
+        assert task.owner == "agent:rescuer"
+        recovered = [
+            event for event in task.history()
+            if event.event_type == "task_claim_recovered"
+        ]
+        assert recovered
+        assert recovered[0].data["previous_owner"] == "agent:crashed"
+
+        with atlas.as_actor("agent:rescuer"):
+            first_expiry = task.claim_expires_at
+            extended = task.heartbeat(60)
+        assert extended >= first_expiry
+
+        task.complete("Recovered and finished")
+        assert task.owner is None
+        assert task.claim_expires_at is None
+
+    def test_permanent_claim_does_not_expire(self):
+        atlas = ta.Atlas("Permanent")
+        task = atlas.add_task("Stay claimed", stage="ready")
+        task.claim("agent:owner")
+        assert task.claim_expires_at is None
+        assert task.claim_is_expired() is False
+        with pytest.raises(ValueError, match="already claimed"):
+            task.claim("agent:other")
+
+
+class TestTaskExecutionFields:
+    def test_execution_fields_are_optional_and_visible_when_set(self):
+        atlas = ta.Atlas("Harness")
+        plain = atlas.add_task("Simple work", stage="ready")
+        assert plain.role is None
+        assert plain.allowed_paths == ()
+        assert plain.verify is None
+        assert "role" not in plain.context(mode="full")
+        assert "Role:" not in plain.brief()
+
+        coded = atlas.add_task(
+            "Patch serializer",
+            stage="ready",
+            role="builder",
+            allowed_paths=["taskatlas/_atlas.py", "tests/test_serialization.py"],
+            verify="pytest tests/test_serialization.py",
+        )
+        full = coded.context(mode="full")
+        assert full["role"] == "builder"
+        assert full["allowed_paths"] == [
+            "taskatlas/_atlas.py",
+            "tests/test_serialization.py",
+        ]
+        assert full["verify"] == "pytest tests/test_serialization.py"
+        brief = coded.brief()
+        assert "Role: builder" in brief
+        assert "Verify: pytest tests/test_serialization.py" in brief
+
+        receipt = coded.complete(
+            "Serializer patched",
+            verification_level="unit",
+        )
+        assert receipt["verification_level"] == "unit"
+        assert coded.result["verification_level"] == "unit"
+
+        restored = ta.Atlas.from_dict(atlas.to_dict()).get_task(coded.id)
+        assert restored.role == "builder"
+        assert restored.verify == "pytest tests/test_serialization.py"
 
 
 class TestTaskPropertyGuards:

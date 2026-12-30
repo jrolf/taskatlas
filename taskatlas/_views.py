@@ -41,12 +41,18 @@ def _task_card(task):
 # ------------------------------------------------------------------
 
 
+def _resolve_scope_ids(atlas, *, goal_id=None, dream_id=None):
+    """Resolve optional Goal/Dream scope keys, accepting aliases."""
+    if goal_id is not None:
+        goal_id = atlas.get_goal(goal_id).id
+    if dream_id is not None:
+        dream_id = atlas.get_dream(dream_id).id
+    return goal_id, dream_id
+
+
 def render_board(atlas, *, goal_id=None, dream_id=None, **filters):
     """Return Tasks bucketed by workflow stage, optionally scoped transitively."""
-    if goal_id is not None and goal_id not in atlas._goals:
-        raise KeyError(f"No goal with id {goal_id!r}")
-    if dream_id is not None and dream_id not in atlas._dreams:
-        raise KeyError(f"No dream with id {dream_id!r}")
+    goal_id, dream_id = _resolve_scope_ids(atlas, goal_id=goal_id, dream_id=dream_id)
 
     if goal_id is not None:
         goal = atlas._goals[goal_id]
@@ -339,10 +345,7 @@ def render_queue(
     - Ties break by ``unblocks_count``, workflow stage readiness, Goal priority,
       Dream priority (never hijacking tactical urgency), and FIFO creation order.
     """
-    if goal_id is not None and goal_id not in atlas._goals:
-        raise KeyError(f"No goal with id {goal_id!r}")
-    if dream_id is not None and dream_id not in atlas._dreams:
-        raise KeyError(f"No dream with id {dream_id!r}")
+    goal_id, dream_id = _resolve_scope_ids(atlas, goal_id=goal_id, dream_id=dream_id)
 
     allowed_stages = (
         frozenset(stages)
@@ -382,12 +385,13 @@ def render_queue(
         if _workstream_is_paused(task, atlas):
             continue
 
+        live_owner = None if task.claim_is_expired() else task.owner
         if not include_claimed:
             if owner is not None:
-                if task.owner is not None and task.owner != owner:
+                if live_owner is not None and live_owner != owner:
                     continue
             else:
-                if task.owner is not None:
+                if live_owner is not None:
                     continue
 
         trans_deps = get_dependents(task.id)
@@ -434,8 +438,8 @@ def render_queue(
             "effective_priority": PRIORITY_BY_RANK[eff_rank],
             "priority_boosted": eff_rank > nominal_rank,
             "unblocks_count": unblocks_count,
-            "owner": task.owner,
-            "claimed_at": task.claimed_at,
+            "owner": None if task.claim_is_expired() else task.owner,
+            "claimed_at": None if task.claim_is_expired() else task.claimed_at,
             "tags": list(task.tags),
             "goal_ids": list(eff_gids),
         }
@@ -690,10 +694,7 @@ def render_atlas_brief(
     the ready queue stays visible whenever the budget can hold it.
     """
     _validate_max_chars(max_chars)
-    if goal_id is not None and goal_id not in atlas._goals:
-        raise KeyError(f"No goal with id {goal_id!r}")
-    if dream_id is not None and dream_id not in atlas._dreams:
-        raise KeyError(f"No dream with id {dream_id!r}")
+    goal_id, dream_id = _resolve_scope_ids(atlas, goal_id=goal_id, dream_id=dream_id)
 
     title = atlas.name or "Untitled Atlas"
     header = [f"# Atlas: {title}"]
@@ -916,8 +917,13 @@ def render_task_brief(task, *, max_chars=None):
     """Render a compact Markdown briefing for a single Task (including upstream receipts)."""
     _validate_max_chars(max_chars)
     blocked_flag = " | BLOCKED" if task.is_blocked else ""
-    owner_flag = f" | Owner: {task.owner}" if task.owner else ""
-    claimed_flag = f" | Claimed: {task.claimed_at}" if task.claimed_at else ""
+    live_owner = None if task.claim_is_expired() else task.owner
+    owner_flag = f" | Owner: {live_owner}" if live_owner else ""
+    claimed_flag = (
+        f" | Claimed: {task.claimed_at}"
+        if task.claimed_at and live_owner
+        else ""
+    )
     lines = [
         f"# Task {task.id}: {task.title}",
         f"Stage: {task.stage} | Priority: {task.priority}{blocked_flag}{owner_flag}{claimed_flag}",
@@ -940,6 +946,12 @@ def render_task_brief(task, *, max_chars=None):
 
     if task.summary:
         lines.append(f"Summary: {task.summary}")
+    if task.role:
+        lines.append(f"Role: {task.role}")
+    if task.allowed_paths:
+        lines.append(f"Allowed paths: {', '.join(task.allowed_paths)}")
+    if task.verify:
+        lines.append(f"Verify: {task.verify}")
     if task.is_held:
         lines.append(f"Hold: {task.hold_reason}")
 

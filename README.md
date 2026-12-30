@@ -16,11 +16,11 @@ A lean, zero-dependency Python engine for long-horizon intentionality: **Dreams*
 An **Atlas** is the navigable world and factory for three horizons of intentionality:
 
 - **Dreams** *(optional)* - enduring open-world visions and north stars (`seed`, `active`, `dormant`, `realized`, `abandoned`), evaluated by milestone momentum and stall detection rather than a fake completion percentage.
-- **Goals** - convergent, falsifiable outcomes (`proposed`, `active`, `paused`, `achieved`, `abandoned`) with verifiable acceptance `criteria`, additive `open` / `passed` / `failed` verdicts, and `outcome` summaries.
-- **Tasks** - executable work units (`inbox`, `ready`, `active`, `review`, `done`, `canceled`) with non-destructive external holds (`hold()`), multi-agent ownership (`claim()` / `claimed_at`), and structured completion receipts (`complete()`).
+- **Goals** - convergent, falsifiable outcomes (`proposed`, `active`, `paused`, `achieved`, `abandoned`) with verifiable acceptance `criteria`, `open` / `passed` / `failed` verdicts that gate `achieve()`, and `outcome` summaries.
+- **Tasks** - executable work units (`inbox`, `ready`, `active`, `review`, `done`, `canceled`) with non-destructive external holds (`hold()`), multi-agent ownership (`claim()` / optional leases), optional execution fields (`role`, `allowed_paths`, `verify`), and structured completion receipts (`complete()`).
 - **Causal & Contextual Links** - acyclic `depends_on` prerequisites (plus `.blocks()`), `relates_to`, and `derived_from`.
-- **Single-Store History & Deltas** - immutable `Event` audit trails with `actor` provenance, cursor tailing (`events_since()`), snapshot `diff()`, and safe archival `compact()`.
-- **Agent-Native Orientation & Tools** - critical-path `queue()`, `claim_next()`, hydrated neighborhood `context()`, token-tight Markdown `brief()`, and portable JSON-Schema tools (`tool_schemas()`, `dispatch()`, `as_tools()`).
+- **Single-Store History & Deltas** - immutable `Event` audit trails with `actor` provenance, cursor tailing (`events_since()`), snapshot `diff()`, conservative `merge()`, and safe archival `compact()`.
+- **Agent-Native Orientation & Tools** - critical-path `queue()`, `claim_next()`, hydrated neighborhood `context()`, token-tight Markdown `brief()`, optional caller aliases, and portable JSON-Schema tools (`tool_schemas()`, `dispatch()`, `as_tools()`), including a short worker profile.
 
 ---
 
@@ -133,8 +133,9 @@ Workflow position, impediments, completion vs. abandonment, and visibility shelv
 checkpoint = atlas.cursor
 
 with atlas.as_actor("agent:worker-1"):
-    jwt.claim(move_active=True)
-    print(jwt.claimed_at)  # claim timestamp; not a lease
+    jwt.claim(move_active=True, lease_seconds=300)
+    print(jwt.claimed_at)  # claim timestamp
+    print(jwt.claim_expires_at)  # lease deadline; omit lease_seconds for a permanent claim
     jwt.note("Selected EdDSA keys.")
     jwt.complete("Verifier passing 28 unit tests.", artifacts=["src/jwt.py"])
 
@@ -144,6 +145,7 @@ api.set_criterion_verdict(
     "passed",
     evidence="28 unit tests passing",
 )
+api.achieve(outcome="JWT verifier landed with tests.")  # refused while any criterion is unmet
 
 # Tail events chronologically since a cursor or timestamp
 for ev in atlas.events_since(checkpoint):
@@ -153,6 +155,7 @@ for ev in atlas.events_since(checkpoint):
 copy_atlas = atlas.copy()
 copy_atlas.add_task("Follow-up audit", stage="ready")
 delta = atlas.diff(copy_atlas)
+atlas.merge(copy_atlas)  # fast path when the parent has not moved
 ```
 
 ### 4. Zero-Dependency Agent Tool Seam
@@ -160,11 +163,12 @@ delta = atlas.diff(copy_atlas)
 Plug an `Atlas` straight into `ThoughtFlow` or any function-calling LLM loop:
 
 ```python
-schemas = atlas.tool_schemas()  # 9 portable JSON-Schema tool definitions
+schemas = atlas.tool_schemas()  # 9 portable JSON-Schema planner tools
+worker_schemas = atlas.tool_schemas(profile="worker")  # orient, claim_next, complete, note
 receipt = atlas.dispatch("atlas_orient", {"format": "brief"}, actor="agent:planner")
 
 # Or bind directly as ThoughtFlow TOOLs:
-# tools = [TOOL(**spec) for spec in atlas.as_tools(actor="agent:worker")]
+# tools = [TOOL(**spec) for spec in atlas.as_tools(actor="agent:worker", profile="worker")]
 ```
 
 ---
@@ -174,10 +178,10 @@ receipt = atlas.dispatch("atlas_orient", {"format": "brief"}, actor="agent:plann
 ```
 taskatlas/
 ├── __init__.py     # Public API: Atlas, Dream, Goal, Task, Link, Event
-├── _atlas.py       # Atlas root factory, event store, diffs, compaction, generation CAS I/O
+├── _atlas.py       # Atlas root factory, event store, diffs, merge, compaction, generation CAS I/O
 ├── _dream.py       # Optional Dream horizon, milestone momentum, stall detection
-├── _goal.py        # Convergent Goal model, criteria, verdicts, outcomes, progress
-├── _task.py        # Executable Task model, receipts, holds, worker claims, claimed_at
+├── _goal.py        # Convergent Goal model, criteria, verdicts, gated achieve, progress
+├── _task.py        # Executable Task model, receipts, holds, claims, leases, execution fields
 ├── _base.py        # Bound _WorkItem and _CausalWorkItem physics
 ├── _link.py        # Immutable Link model (depends_on, relates_to, derived_from)
 ├── _event.py       # Immutable Event model with actor provenance

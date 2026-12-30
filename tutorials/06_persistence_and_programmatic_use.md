@@ -27,7 +27,7 @@ restored = ta.Atlas.load("runbook.json")
 
 ## 2. Multi-Worker Coordination With `claim()` and `release()`
 
-When multiple agents pull from a shared Atlas, `claim()` prevents double-pickup and filters claimed tasks out of peer worker queues automatically. A successful claim stamps `task.claimed_at`. That timestamp is observational only: TaskAtlas does not expire claims. Threads that share one in-memory Atlas are serialized by the Atlas lock, including `claim_next()`.
+When multiple agents pull from a shared Atlas, `claim()` prevents double-pickup and filters claimed tasks out of peer worker queues automatically. A successful claim stamps `task.claimed_at`. Permanent claims remain the default. Pass `lease_seconds=` to stamp `claim_expires_at`; expiry is evaluated lazily, and another worker can reclaim an expired task. `heartbeat(lease_seconds)` extends a live lease. Threads that share one in-memory Atlas are serialized by the Atlas lock, including `claim_next()`.
 
 ```python
 task.complete("Canary nodes drained")
@@ -36,20 +36,39 @@ t2 = goal.add_task("Migrate shard 2", stage="ready", priority="high")
 
 # Worker 1 claims the top task and moves it to 'active'
 w1_next = atlas.queue(owner="agent:worker-1")[0]
-atlas.get_task(w1_next["id"]).claim("agent:worker-1", move_active=True)
+atlas.get_task(w1_next["id"]).claim("agent:worker-1", move_active=True, lease_seconds=300)
 
 # Worker 2 asks for work: t1 is automatically excluded; Worker 2 gets t2!
 w2_next = atlas.queue(owner="agent:worker-2")[0]
 assert w2_next["id"] == t2.id
 
 # Short worker path: claim the top ready leaf and receive hydrated context.
-claimed = atlas.claim_next("agent:worker-2", move_active=True)
+claimed = atlas.claim_next("agent:worker-2", move_active=True, lease_seconds=300)
 # claimed is None when nothing is ready; otherwise claimed['context'] is the task card.
 ```
 
 ---
 
-## 3. Long-Horizon Hygiene With `atlas.compact()`
+## 3. Coding-Agent Execution Fields And Aliases
+
+Harnesses can join on a stable alias and hand a worker a small execution card without turning TaskAtlas into a CI system. These fields are optional and stay out of views when unused. Dreams are not required.
+
+```python
+task = atlas.add_task(
+    "Patch serializer",
+    alias="T3",
+    stage="ready",
+    role="builder",
+    allowed_paths=["taskatlas/_atlas.py"],
+    verify="pytest tests/test_serialization.py",
+)
+assert atlas.get_task("T3") is task
+task.complete("Serializer patched", verification_level="unit")
+```
+
+---
+
+## 4. Long-Horizon Hygiene With `atlas.compact()`
 
 Over months of continuous agent operation, completed tasks and fine-grained events accumulate. `atlas.compact()` shelves terminal items, safely prunes archived items that have *no* active children or active dependents into `atlas.meta["_compaction_ledger"]`, and trims old events:
 
@@ -71,13 +90,14 @@ print(report)
 
 ---
 
-## 4. Zero-Dependency Agent Tool Seam (`tool_schemas`, `dispatch`, `as_tools`)
+## 5. Zero-Dependency Agent Tool Seam (`tool_schemas`, `dispatch`, `as_tools`)
 
 Instead of writing custom tool wrappers for every agent, use `Atlas`'s built-in tool router:
 
 ```python
-# 1. Inspect portable JSON-Schema definitions (9 tools)
+# 1. Inspect portable JSON-Schema definitions (9 planner tools by default)
 schemas = atlas.tool_schemas()
+worker_schemas = atlas.tool_schemas(profile="worker")
 
 # 2. Dispatch a tool call (accepts a Python dict or raw JSON string from an LLM)
 orient = atlas.dispatch("atlas_orient", {"format": "brief"}, actor="agent:planner")
