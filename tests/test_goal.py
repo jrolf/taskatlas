@@ -24,11 +24,20 @@ class TestGoalLifecycleAndCriteria:
         goal.remove_criterion("Runbook published")
         assert len(goal.criteria) == 2
 
+        with pytest.raises(ValueError, match="unmet"):
+            goal.achieve(outcome="Deployed v1.0; p99 measured at 18ms.")
+        assert goal.status == "active"
+
+        goal.set_criterion_verdict(
+            "At-least-once delivery under broker restart",
+            "passed",
+        )
+        goal.set_criterion_verdict("p99 latency under 50ms", "passed")
         goal.achieve(outcome="Deployed v1.0; p99 measured at 18ms.")
         assert goal.status == "achieved"
         assert "18ms" in goal.outcome
 
-    def test_criterion_verdicts_are_additive_and_do_not_gate_achieve(self):
+    def test_criterion_verdicts_gate_achieve_unless_forced(self):
         atlas = ta.Atlas("Verdicts")
         goal = atlas.add_goal(
             "Ship ingestion v1",
@@ -52,9 +61,15 @@ class TestGoalLifecycleAndCriteria:
         assert records["Replay harness green"]["status"] == "passed"
         assert records["Replay harness green"]["evidence"] == "CI run 1842"
         assert records["Runbook published"]["status"] == "failed"
+        assert goal.unmet_criteria() == ["Runbook published"]
 
-        # Verdicts are bookkeeping. achieve() still succeeds with a failed criterion.
-        goal.achieve(outcome="Shipped with a documented runbook gap.")
+        with pytest.raises(ValueError, match="unmet"):
+            goal.achieve(outcome="Shipped with a documented runbook gap.")
+        with pytest.raises(ValueError, match="unmet"):
+            goal.set_status("achieved")
+        assert goal.status == "active"
+
+        goal.achieve(outcome="Shipped with a documented runbook gap.", force=True)
         assert goal.status == "achieved"
 
         restored = ta.Atlas.from_dict(atlas.to_dict()).get_goal(goal.id)
@@ -74,6 +89,28 @@ class TestGoalLifecycleAndCriteria:
             goal.set_criterion_verdict("Missing", "passed")
         with pytest.raises(ValueError, match="Invalid criterion verdict"):
             goal.set_criterion_verdict("Replay harness green", "maybe")
+
+    def test_goal_without_criteria_can_still_achieve(self):
+        atlas = ta.Atlas("No Criteria")
+        goal = atlas.add_goal("Ship anyway", status="active")
+        goal.achieve(outcome="Done")
+        assert goal.status == "achieved"
+
+    def test_create_achieved_goal_with_criteria_requires_force(self):
+        atlas = ta.Atlas("Create Achieved")
+        with pytest.raises(ValueError, match="unmet"):
+            atlas.add_goal(
+                "Already done",
+                status="achieved",
+                criteria=["Must be verified"],
+            )
+        goal = atlas.add_goal(
+            "Already done",
+            status="achieved",
+            criteria=["Must be verified"],
+            force=True,
+        )
+        assert goal.status == "achieved"
 
     def test_abandon_and_archive_preserve_resolution(self):
         atlas = ta.Atlas("Abandonment")

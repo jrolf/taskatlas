@@ -84,6 +84,10 @@ _TOOL_SCHEMAS = (
                     "type": "string",
                     "description": "Existing Dream ID ('d-...') to update; omit to create.",
                 },
+                "alias": {
+                    "type": "string",
+                    "description": "Optional caller-stable alias.",
+                },
                 "title": {"type": "string", "description": "Dream title."},
                 "vision": {
                     "type": "string",
@@ -115,6 +119,10 @@ _TOOL_SCHEMAS = (
                     "type": "string",
                     "description": "Existing Goal ID ('g-...') to update; omit to create.",
                 },
+                "alias": {
+                    "type": "string",
+                    "description": "Optional caller-stable alias.",
+                },
                 "title": {"type": "string", "description": "Goal title."},
                 "summary": {"type": "string", "description": "Goal summary."},
                 "status": {"type": "string", "enum": list(GOAL_STATUSES)},
@@ -131,6 +139,20 @@ _TOOL_SCHEMAS = (
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Falsifiable acceptance criteria.",
+                },
+                "criterion_verdicts": {
+                    "type": "object",
+                    "description": (
+                        "Map of criterion text to 'open'/'passed'/'failed', or "
+                        "to an object with status and optional evidence."
+                    ),
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": (
+                        "Set true to mark a Goal achieved even when criteria "
+                        "are unmet."
+                    ),
                 },
                 "outcome": {
                     "type": "string",
@@ -155,7 +177,24 @@ _TOOL_SCHEMAS = (
         "parameters": {
             "type": "object",
             "properties": {
+                "alias": {
+                    "type": "string",
+                    "description": "Optional caller-stable alias.",
+                },
                 "title": {"type": "string", "description": "Actionable task title."},
+                "role": {
+                    "type": "string",
+                    "description": "Optional worker role that should run this task.",
+                },
+                "allowed_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional paths the worker may touch.",
+                },
+                "verify": {
+                    "type": "string",
+                    "description": "Optional verification recipe requested before work.",
+                },
                 "summary": {"type": "string", "description": "Detailed task scope."},
                 "stage": {
                     "type": "string",
@@ -198,6 +237,14 @@ _TOOL_SCHEMAS = (
                 "claim": {
                     "type": "string",
                     "description": "Worker/agent identifier claiming this task.",
+                },
+                "lease_seconds": {
+                    "type": "number",
+                    "description": "Optional lease applied with claim.",
+                },
+                "heartbeat": {
+                    "type": "number",
+                    "description": "Extend a live leased claim by this many seconds.",
                 },
                 "release": {
                     "type": "boolean",
@@ -252,6 +299,12 @@ _TOOL_SCHEMAS = (
                     "type": "string",
                     "description": "Optional replacement Task ID when canceled.",
                 },
+                "verification_level": {
+                    "type": "string",
+                    "description": (
+                        "Optional record of the verification that actually happened."
+                    ),
+                },
                 "archive": {"type": "boolean"},
                 "reason": {"type": "string"},
             },
@@ -299,12 +352,71 @@ _TOOL_SCHEMAS = (
     },
 )
 
+_CLAIM_NEXT_SCHEMA = {
+    "name": "atlas_claim_next",
+    "description": (
+        "Claim the top ready leaf task for a worker and return hydrated context. "
+        "Uses the same readiness rules as the Atlas queue."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "owner": {
+                "type": "string",
+                "description": "Worker identity. Defaults to the dispatch actor.",
+            },
+            "goal_id": {
+                "type": "string",
+                "description": "Optional Goal ID or alias to scope the pickup.",
+            },
+            "dream_id": {
+                "type": "string",
+                "description": "Optional Dream ID or alias to scope the pickup.",
+            },
+            "lease_seconds": {
+                "type": "number",
+                "description": "Optional claim lease. Omit for a permanent claim.",
+            },
+            "move_active": {
+                "type": "boolean",
+                "description": "Move inbox/ready tasks to active (default true).",
+            },
+            "reason": {"type": "string"},
+        },
+        "required": [],
+    },
+}
+
+_WORKER_TOOL_NAMES = (
+    "atlas_orient",
+    "atlas_claim_next",
+    "atlas_complete_task",
+    "atlas_note",
+)
+
 _SCHEMA_BY_NAME = {schema["name"]: schema for schema in _TOOL_SCHEMAS}
+_SCHEMA_BY_NAME[_CLAIM_NEXT_SCHEMA["name"]] = _CLAIM_NEXT_SCHEMA
 
 
-def get_tool_schemas():
-    """Return deep-copied JSON Schema descriptors for all TaskAtlas agent tools."""
-    return copy.deepcopy(list(_TOOL_SCHEMAS))
+def _schemas_for_profile(profile):
+    """Return the schema tuple for ``full`` or ``worker`` tool profiles."""
+    if profile in (None, "full"):
+        return _TOOL_SCHEMAS
+    if profile == "worker":
+        worker_schemas = []
+        for name in _WORKER_TOOL_NAMES:
+            worker_schemas.append(_SCHEMA_BY_NAME[name])
+        return tuple(worker_schemas)
+    raise ValueError("profile must be 'full' or 'worker'")
+
+
+def get_tool_schemas(profile="full"):
+    """Return deep-copied JSON Schema descriptors for TaskAtlas agent tools.
+
+    ``profile='full'`` keeps the planner surface of nine tools. ``profile='worker'``
+    returns the short hop-0 loop: orient, claim next, complete, and note.
+    """
+    return copy.deepcopy(list(_schemas_for_profile(profile)))
 
 
 def _ok(tool_name, result):
@@ -351,17 +463,23 @@ def _parse_arguments(raw_args):
     )
 
 
-def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
+def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None, profile="full"):
     """Validate and execute one named tool call against *atlas*.
 
     Always returns a JSON-serializable receipt dict ``{'ok': bool, ...}`` with
     actionable error hints on invalid IDs, lifecycle violations, or cycles.
+    ``profile='worker'`` accepts only the short worker tool set.
     """
-    if tool_name not in _SCHEMA_BY_NAME:
+    try:
+        allowed_names = {schema["name"] for schema in _schemas_for_profile(profile)}
+    except ValueError as exc:
+        return _err(tool_name, str(exc), hint="Use profile 'full' or 'worker'.")
+
+    if tool_name not in allowed_names:
         return _err(
             tool_name,
             f"Unknown tool {tool_name!r}",
-            hint=f"Valid tools: {sorted(_SCHEMA_BY_NAME)}",
+            hint=f"Valid tools: {sorted(allowed_names)}",
         )
 
     try:
@@ -439,6 +557,7 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                     status=args.get("status", "seed"),
                     priority=args.get("priority", "medium"),
                     tags=args.get("tags"),
+                    alias=args.get("alias"),
                     actor=actor,
                 )
                 if args.get("archive"):
@@ -446,6 +565,8 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                 return _ok(tool_name, dream.context(mode="compact"))
 
             dream = atlas.get_dream(dream_id)
+            if "alias" in args:
+                dream.set_alias(args.get("alias"), actor=actor)
             if "title" in args and args["title"] is not None:
                 dream.set_title(args["title"], reason=reason, actor=actor)
             if "vision" in args and args["vision"] is not None:
@@ -481,6 +602,8 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                     criteria=args.get("criteria"),
                     outcome=args.get("outcome", ""),
                     tags=args.get("tags"),
+                    alias=args.get("alias"),
+                    force=bool(args.get("force")),
                     actor=actor,
                 )
                 if args.get("archive"):
@@ -488,6 +611,8 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                 return _ok(tool_name, goal.context(mode="compact"))
 
             goal = atlas.get_goal(goal_id)
+            if "alias" in args:
+                goal.set_alias(args.get("alias"), actor=actor)
             if "title" in args and args["title"] is not None:
                 goal.set_title(args["title"], reason=reason, actor=actor)
             if "summary" in args and args["summary"] is not None:
@@ -502,12 +627,32 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                 )
             for crit in _expect_str_list(args.get("criteria"), "criteria"):
                 goal.add_criterion(crit, actor=actor)
+            raw_verdicts = args.get("criterion_verdicts")
+            if raw_verdicts is not None:
+                if not isinstance(raw_verdicts, dict):
+                    raise TypeError("criterion_verdicts must be an object")
+                for text, record in raw_verdicts.items():
+                    if isinstance(record, str):
+                        goal.set_criterion_verdict(text, record, actor=actor)
+                    elif isinstance(record, dict):
+                        goal.set_criterion_verdict(
+                            text,
+                            record.get("status"),
+                            evidence=record.get("evidence"),
+                            actor=actor,
+                        )
+                    else:
+                        raise TypeError(
+                            "Each criterion verdict must be a status string "
+                            "or an object with status and optional evidence"
+                        )
             if "status" in args and args["status"] is not None:
                 goal.set_status(
                     args["status"],
                     reason=reason,
                     outcome=args.get("outcome"),
                     actor=actor,
+                    force=bool(args.get("force")),
                 )
             elif "outcome" in args and args["outcome"] is not None:
                 goal.set_outcome(args["outcome"], reason=reason, actor=actor)
@@ -542,6 +687,10 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                 goal_ids=goal_ids,
                 parent_task_id=args.get("parent_task_id"),
                 tags=args.get("tags"),
+                alias=args.get("alias"),
+                role=args.get("role"),
+                allowed_paths=args.get("allowed_paths"),
+                verify=args.get("verify"),
                 actor=actor,
             )
             for dep_target in dep_targets:
@@ -558,7 +707,14 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
             if args.get("release"):
                 task.release(reason=reason, actor=actor)
             if args.get("claim"):
-                task.claim(args["claim"], reason=reason, actor=actor)
+                task.claim(
+                    args["claim"],
+                    lease_seconds=args.get("lease_seconds"),
+                    reason=reason,
+                    actor=actor,
+                )
+            if args.get("heartbeat") is not None:
+                task.heartbeat(args["heartbeat"], actor=actor)
             if args.get("unhold"):
                 task.unhold(reason=reason, actor=actor)
             if args.get("hold_reason"):
@@ -595,6 +751,7 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                     summary=summary,
                     artifacts=args.get("artifacts"),
                     data=args.get("data"),
+                    verification_level=args.get("verification_level"),
                     reason=reason,
                     archive=archive,
                     actor=actor,
@@ -614,6 +771,18 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
                 tool_name,
                 {"task": task.context(mode="compact"), "receipt": receipt},
             )
+
+        if tool_name == "atlas_claim_next":
+            claimed = atlas.claim_next(
+                args.get("owner"),
+                goal_id=args.get("goal_id"),
+                dream_id=args.get("dream_id"),
+                move_active=args.get("move_active", True),
+                lease_seconds=args.get("lease_seconds"),
+                reason=args.get("reason"),
+                actor=actor,
+            )
+            return _ok(tool_name, claimed)
 
         if tool_name == "atlas_note":
             entity_id = args.get("entity_id")
@@ -663,7 +832,7 @@ def dispatch_tool(atlas, tool_name, arguments=None, *, actor=None):
     return _err(tool_name, f"Unhandled tool {tool_name!r}")
 
 
-def build_bound_tools(atlas, *, actor=None):
+def build_bound_tools(atlas, *, actor=None, profile="full"):
     """Build ``[{name, description, parameters, fn}, ...]`` specs bound to *atlas*.
 
     Compatible directly with ThoughtFlow::
@@ -671,18 +840,36 @@ def build_bound_tools(atlas, *, actor=None):
         tools = [TOOL(**spec) for spec in atlas.as_tools(actor="agent:worker")]
     """
     specs = []
-    for schema in get_tool_schemas():
+    for schema in get_tool_schemas(profile=profile):
         name = schema["name"]
 
         def _make_fn(bound_name):
             def _call(arguments=None, **kwargs):
                 if arguments is None:
-                    return dispatch_tool(atlas, bound_name, kwargs, actor=actor)
+                    return dispatch_tool(
+                    atlas,
+                    bound_name,
+                    kwargs,
+                    actor=actor,
+                    profile=profile,
+                )
                 if isinstance(arguments, dict) and kwargs:
                     merged = dict(arguments)
                     merged.update(kwargs)
-                    return dispatch_tool(atlas, bound_name, merged, actor=actor)
-                return dispatch_tool(atlas, bound_name, arguments, actor=actor)
+                    return dispatch_tool(
+                        atlas,
+                        bound_name,
+                        merged,
+                        actor=actor,
+                        profile=profile,
+                    )
+                return dispatch_tool(
+                    atlas,
+                    bound_name,
+                    arguments,
+                    actor=actor,
+                    profile=profile,
+                )
 
             return _call
 

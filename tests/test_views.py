@@ -173,6 +173,26 @@ class TestCriticalPathReadinessQueue:
         # Urgent tactical outage fix still wins #1; among equal medium tasks, high-dream task wins!
         assert q_ids == [t_ops_urgent.id, t_dream_med.id, t_ops_med.id]
 
+    def test_expired_claim_reenters_ready_queue(self):
+        atlas = ta.Atlas("Expired Queue")
+        live = atlas.add_task("Live claim", stage="ready", priority="high")
+        expired = atlas.add_task("Expired claim", stage="ready", priority="urgent")
+        live.claim("agent:live")
+        expired.claim("agent:ghost", lease_seconds=30)
+        expired._claim_expires_at = "2000-01-01T00:00:00+00:00"
+
+        queued = [item["id"] for item in atlas.queue()]
+        assert expired.id in queued
+        assert live.id not in queued
+
+    def test_execution_fields_appear_in_brief_only_when_set(self):
+        atlas = ta.Atlas("Execution Brief")
+        plain = atlas.add_task("Plain", stage="ready")
+        coded = atlas.add_task("Coded", stage="ready", role="reviewer", verify="ruff check .")
+        assert "Role:" not in plain.brief()
+        assert "Role: reviewer" in coded.brief()
+        assert "Verify: ruff check ." in coded.brief()
+
 
 class TestBriefCharBudget:
     def _large_atlas(self):

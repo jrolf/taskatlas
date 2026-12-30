@@ -176,3 +176,77 @@ class TestAgentToolSeam:
         assert bad_hold["ok"] is False
         assert "hold_reason" in bad_hold["hint"]
         assert open_task.is_held is False
+
+    def test_worker_profile_exposes_short_loop_only(self):
+        atlas = ta.Atlas("Worker Tools")
+        names = [schema["name"] for schema in ta.Atlas.tool_schemas(profile="worker")]
+        assert names == [
+            "atlas_orient",
+            "atlas_claim_next",
+            "atlas_complete_task",
+            "atlas_note",
+        ]
+        task = atlas.add_task("Ready work", stage="ready", alias="T3")
+        claimed = atlas.dispatch(
+            "atlas_claim_next",
+            {"owner": "agent:worker"},
+            actor="agent:worker",
+            profile="worker",
+        )
+        assert claimed["ok"] is True
+        assert claimed["result"]["id"] == task.id
+
+        blocked = atlas.dispatch(
+            "atlas_add_task",
+            {"title": "Should not plan"},
+            profile="worker",
+        )
+        assert blocked["ok"] is False
+
+        done = atlas.dispatch(
+            "atlas_complete_task",
+            {"task_id": "T3", "summary": "Finished"},
+            profile="worker",
+        )
+        assert done["ok"] is True
+        assert task.stage == "done"
+
+    def test_upsert_goal_records_verdicts_and_gates_achieve(self):
+        atlas = ta.Atlas("Criterion Tools")
+        created = atlas.dispatch(
+            "atlas_upsert_goal",
+            {
+                "title": "Ship connector",
+                "status": "active",
+                "criteria": ["Replay harness green"],
+            },
+        )
+        goal_id = created["result"]["id"]
+
+        blocked = atlas.dispatch(
+            "atlas_upsert_goal",
+            {"goal_id": goal_id, "status": "achieved"},
+        )
+        assert blocked["ok"] is False
+        assert "unmet" in blocked["error"]
+
+        verdict = atlas.dispatch(
+            "atlas_upsert_goal",
+            {
+                "goal_id": goal_id,
+                "criterion_verdicts": {
+                    "Replay harness green": {
+                        "status": "passed",
+                        "evidence": "CI 1842",
+                    }
+                },
+            },
+        )
+        assert verdict["ok"] is True
+
+        achieved = atlas.dispatch(
+            "atlas_upsert_goal",
+            {"goal_id": goal_id, "status": "achieved", "outcome": "Shipped"},
+        )
+        assert achieved["ok"] is True
+        assert atlas.get_goal(goal_id).status == "achieved"

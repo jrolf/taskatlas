@@ -13,6 +13,15 @@ from taskatlas._types import LINK_KINDS, PRIORITY_LEVELS
 _FACTORY_TOKEN = object()
 
 
+def _normalize_alias(alias):
+    """Return a stripped alias string, or None when no alias is supplied."""
+    if alias is None:
+        return None
+    if not isinstance(alias, str) or not alias.strip():
+        raise ValueError("alias must be a non-empty string or None")
+    return alias.strip()
+
+
 def _now():
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
@@ -104,8 +113,9 @@ def _entity_stub(item):
     if item._entity_type == "task":
         stub["stage"] = item.stage
         stub["is_blocked"] = item.is_blocked
-        if item.owner is not None:
-            stub["owner"] = item.owner
+        live_owner = None if item.claim_is_expired() else item.owner
+        if live_owner is not None:
+            stub["owner"] = live_owner
             if item.claimed_at is not None:
                 stub["claimed_at"] = item.claimed_at
         if item.is_held:
@@ -135,6 +145,7 @@ class _WorkItem:
     _id_prefix = ""
     _BASE_KEYS = frozenset({
         "id",
+        "alias",
         "title",
         "summary",
         "priority",
@@ -192,7 +203,13 @@ class _WorkItem:
             validate_id(raw_id, expected_prefix=self._id_prefix)
             self._id = raw_id
         else:
-            self._id = make_id(self._id_prefix, existing=existing_ids)
+            reserved = set(existing_ids)
+            reserved.update(getattr(atlas, "_alias_index", {}))
+            self._id = make_id(self._id_prefix, existing=reserved)
+        self._alias = _normalize_alias(opts.get("alias"))
+        if self._alias is not None:
+            atlas._ensure_unique_alias(self._alias, entity_id=self._id)
+            atlas._alias_index[self._alias] = self._id
         self._title = title
         self._summary = opts.get("summary", "") or ""
         if not isinstance(self._summary, str):
@@ -236,6 +253,41 @@ class _WorkItem:
     @id.setter
     def id(self, value):
         raise AttributeError("Entity 'id' is immutable")
+
+    @property
+    def alias(self):
+        """Optional caller-stable join key, or None when unset.
+
+        Aliases never replace the canonical ``id``. Lookups accept either.
+        """
+        return self._alias
+
+    @alias.setter
+    def alias(self, value):
+        raise AttributeError(
+            "Cannot assign to 'alias' directly; use set_alias(alias) or set_alias(None)"
+        )
+
+    def set_alias(self, alias, *, actor=None):
+        """Set or clear the caller-stable alias used to join external systems."""
+        normalized = _normalize_alias(alias)
+        if normalized == self._alias:
+            return
+        if normalized is not None:
+            self._atlas._ensure_unique_alias(normalized, entity_id=self._id)
+        previous = self._alias
+        if previous is not None:
+            self._atlas._alias_index.pop(previous, None)
+        self._alias = normalized
+        if normalized is not None:
+            self._atlas._alias_index[normalized] = self._id
+        self._touch()
+        self._emit(
+            "alias_changed",
+            actor=actor,
+            old=previous,
+            new=normalized,
+        )
 
     @property
     def created_at(self):
@@ -569,7 +621,7 @@ class _WorkItem:
         target_id = None
         if target is not None:
             if isinstance(target, str):
-                target_id = target
+                target_id = self._atlas._canonical_entity_id(target)
             elif isinstance(target, _WorkItem):
                 target_id = target.id
             else:
@@ -679,6 +731,7 @@ class _WorkItem:
     def _base_to_dict(self):
         return {
             "id": self._id,
+            "alias": self._alias,
             "title": self._title,
             "summary": self._summary,
             "priority": self._priority,
@@ -694,6 +747,14 @@ class _WorkItem:
     def _base_load(self, data):
         self._notes = copy.deepcopy(data.get("notes", []))
         self._link_ids = list(data.get("link_ids", []))
+        loaded_alias = _normalize_alias(data.get("alias"))
+        if loaded_alias != self._alias:
+            if self._alias is not None:
+                self._atlas._alias_index.pop(self._alias, None)
+            self._alias = loaded_alias
+        if self._alias is not None:
+            self._atlas._ensure_unique_alias(self._alias, entity_id=self._id)
+            self._atlas._alias_index[self._alias] = self._id
 
 
 class _CausalWorkItem(_WorkItem):
