@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- `Goal.achieve()` and `set_status("achieved")` now require every criterion verdict to be `passed`. Goals with no criteria can still be achieved. Pass `force=True` to override with outside evidence. `atlas_upsert_goal` accepts `criterion_verdicts` and `force`.
+- Optional unique `alias` on Dreams, Goals, and Tasks. Canonical `d-` / `g-` / `t-` IDs stay immutable. Lookups, tools, filters, and scoped views accept either the generated ID or the alias.
+- Optional Task execution fields `role`, `allowed_paths`, and `verify`, omitted from views when unused. `complete(..., verification_level=...)` records the verification that actually happened.
+- Optional claim leases via `claim(..., lease_seconds=...)` and `claim_next(..., lease_seconds=...)`. `heartbeat()` extends a live lease. Expired claims are reclaimable; permanent claims remain the default.
+- `Atlas.merge(other, base=None)` reconciles a copied Atlas. An idle parent takes the fast path. A moved parent requires `base=` and three-way merge. Conflicts raise instead of last-write-win.
+- Worker tool profile: `tool_schemas(profile="worker")` exposes `atlas_orient`, `atlas_claim_next`, `atlas_complete_task`, and `atlas_note`. The default full profile remains the original nine planner tools.
+
+### Changed
+- Criterion verdicts now gate achievement rather than remaining bookkeeping only.
+
+---
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
@@ -88,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 
 <!-- Release links -->
-[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jrolf/taskatlas/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jrolf/taskatlas/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jrolf/taskatlas/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jrolf/taskatlas/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/jrolf/taskatlas/compare/v0.0.1...v0.0.2

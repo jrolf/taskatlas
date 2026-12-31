@@ -1,6 +1,7 @@
 """Task - an executable unit of work with stages, claims, holds, and receipts."""
 
 import copy
+from datetime import datetime, timedelta, timezone
 
 from taskatlas._base import (
     _FACTORY_TOKEN,
@@ -12,6 +13,49 @@ from taskatlas._base import (
     synchronize_entity_methods,
 )
 from taskatlas._types import TASK_STAGES, TERMINAL_TASK_STAGES
+
+
+def _normalize_optional_text(value, field_name):
+    """Return a stripped non-empty string, or None when the field is unused."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string or None")
+    return value.strip()
+
+
+def _normalize_allowed_paths(raw_paths):
+    """Validate and deduplicate optional worker path leases."""
+    if raw_paths is None:
+        return []
+    if isinstance(raw_paths, str) or not isinstance(raw_paths, (list, tuple)):
+        raise TypeError("allowed_paths must be a list or tuple of non-empty strings")
+    cleaned = []
+    for item in raw_paths:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Each allowed path must be a non-empty string")
+        path = item.strip()
+        if path not in cleaned:
+            cleaned.append(path)
+    return cleaned
+
+
+def _parse_utc(stamp):
+    """Parse an ISO-8601 timestamp into an aware UTC datetime."""
+    parsed = datetime.fromisoformat(stamp)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _lease_deadline(lease_seconds):
+    """Return an ISO expiry timestamp *lease_seconds* from now."""
+    if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float)):
+        raise TypeError("lease_seconds must be a positive number")
+    if lease_seconds <= 0:
+        raise ValueError("lease_seconds must be a positive number")
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=float(lease_seconds))
+    return deadline.isoformat()
 
 
 def _validate_receipt(raw_result):
@@ -47,6 +91,11 @@ class Task(_CausalWorkItem):
         "owner",
         "hold_reason",
         "result",
+        "role",
+        "allowed_paths",
+        "verify",
+        "claimed_at",
+        "claim_expires_at",
     })
 
     def __init__(self, atlas=None, opts=None, *, _token=None, **kwargs):
@@ -80,9 +129,13 @@ class Task(_CausalWorkItem):
         self._child_task_ids = []
         self._goal_ids = deduped_goal_ids
         self._owner = owner
-        # claimed_at records when the current owner took the task. It is not a
-        # lease: nothing expires automatically. Legacy payloads may omit it.
+        # claimed_at records when the current owner took the task. Optional
+        # leases stamp claim_expires_at; expiry is evaluated lazily.
         self._claimed_at = None
+        self._claim_expires_at = None
+        self._role = _normalize_optional_text(opts.get("role"), "role")
+        self._allowed_paths = _normalize_allowed_paths(opts.get("allowed_paths"))
+        self._verify = _normalize_optional_text(opts.get("verify"), "verify")
         self._result = result
 
         if stage in TERMINAL_TASK_STAGES and self._result is None:
@@ -173,6 +226,7 @@ class Task(_CausalWorkItem):
         *,
         artifacts=None,
         data=None,
+        verification_level=None,
         reason=None,
         archive=False,
         actor=None,
@@ -192,6 +246,10 @@ class Task(_CausalWorkItem):
                     raise ValueError("Each artifact path/URI must be a non-empty string")
         if data is not None and not isinstance(data, dict):
             raise TypeError("complete() data must be a dict or None")
+        recorded_level = _normalize_optional_text(
+            verification_level,
+            "verification_level",
+        )
 
         resolved_actor = self._resolve_actor(actor)
         now = _now()
@@ -202,6 +260,8 @@ class Task(_CausalWorkItem):
             "data": copy.deepcopy(data) if data else {},
             "completed_at": now,
         }
+        if recorded_level is not None:
+            receipt["verification_level"] = recorded_level
         if resolved_actor is not None:
             receipt["actor"] = resolved_actor
 
@@ -294,11 +354,7 @@ class Task(_CausalWorkItem):
 
     @property
     def claimed_at(self):
-        """UTC timestamp of the current claim, or None when the task is unclaimed.
-
-        This is an observation, not a lease. TaskAtlas never expires a claim
-        because ``claimed_at`` is old.
-        """
+        """UTC timestamp of the current claim, or None when the task is unclaimed."""
         return self._claimed_at
 
     @claimed_at.setter
@@ -307,18 +363,112 @@ class Task(_CausalWorkItem):
             "Cannot assign to 'claimed_at' directly; use claim() or release()"
         )
 
+    @property
+    def claim_expires_at(self):
+        """UTC lease expiry for the current claim, or None for a permanent claim."""
+        return self._claim_expires_at
+
+    @claim_expires_at.setter
+    def claim_expires_at(self, value):
+        raise AttributeError(
+            "Cannot assign to 'claim_expires_at' directly; use claim() or heartbeat()"
+        )
+
+    @property
+    def role(self):
+        """Optional worker role that should execute this Task."""
+        return self._role
+
+    @role.setter
+    def role(self, value):
+        raise AttributeError("Cannot assign to 'role' directly; use set_role(role)")
+
+    @property
+    def allowed_paths(self):
+        """Optional path lease the worker may touch, as an immutable tuple."""
+        return tuple(self._allowed_paths)
+
+    @allowed_paths.setter
+    def allowed_paths(self, value):
+        raise AttributeError(
+            "Cannot assign to 'allowed_paths' directly; use set_allowed_paths(...)"
+        )
+
+    @property
+    def verify(self):
+        """Optional verification recipe requested before the work runs."""
+        return self._verify
+
+    @verify.setter
+    def verify(self, value):
+        raise AttributeError("Cannot assign to 'verify' directly; use set_verify(verify)")
+
+    def set_role(self, role, *, actor=None):
+        """Set or clear the optional worker role for this Task."""
+        normalized = _normalize_optional_text(role, "role")
+        if normalized == self._role:
+            return
+        previous = self._role
+        self._role = normalized
+        self._touch()
+        self._emit("role_changed", actor=actor, old=previous, new=normalized)
+
+    def set_allowed_paths(self, allowed_paths, *, actor=None):
+        """Replace the optional path lease for this Task."""
+        normalized = _normalize_allowed_paths(allowed_paths)
+        if normalized == self._allowed_paths:
+            return
+        previous = list(self._allowed_paths)
+        self._allowed_paths = normalized
+        self._touch()
+        self._emit(
+            "allowed_paths_changed",
+            actor=actor,
+            old=previous,
+            new=list(normalized),
+        )
+
+    def set_verify(self, verify, *, actor=None):
+        """Set or clear the requested verification recipe."""
+        normalized = _normalize_optional_text(verify, "verify")
+        if normalized == self._verify:
+            return
+        previous = self._verify
+        self._verify = normalized
+        self._touch()
+        self._emit("verify_changed", actor=actor, old=previous, new=normalized)
+
+    def claim_is_expired(self):
+        """Return True when a leased claim has passed ``claim_expires_at``.
+
+        Permanent claims never expire. Expiry is evaluated lazily; TaskAtlas
+        does not run a background reaper.
+        """
+        if self._owner is None or self._claim_expires_at is None:
+            return False
+        return datetime.now(timezone.utc) >= _parse_utc(self._claim_expires_at)
+
     def _clear_claim(self):
-        """Drop owner and claimed_at together so terminal/release paths stay aligned."""
+        """Drop owner, claimed_at, and lease together so terminal paths stay aligned."""
         self._owner = None
         self._claimed_at = None
+        self._claim_expires_at = None
 
-    def claim(self, owner=None, *, move_active=False, reason=None, actor=None):
+    def claim(
+        self,
+        owner=None,
+        *,
+        move_active=False,
+        lease_seconds=None,
+        reason=None,
+        actor=None,
+    ):
         """Claim exclusive worker ownership of this Task.
 
         Raises ``ValueError`` if the Task is terminal or already claimed by a
-        different owner (preventing race-like double pickup across workers).
-        The first successful claim stamps ``claimed_at``. Same-owner reclaim
-        keeps the original timestamp unless a legacy payload omitted it.
+        different owner whose lease is still live. An expired lease is treated
+        as unclaimed, so another worker can recover the task. Permanent claims
+        remain the default when ``lease_seconds`` is omitted.
         """
         if self._is_terminal():
             raise ValueError(f"Cannot claim terminal task {self._id!r}")
@@ -328,29 +478,47 @@ class Task(_CausalWorkItem):
         if not isinstance(claimer, str) or not claimer.strip():
             raise ValueError("claim() requires a non-empty owner or active actor")
 
+        recovered_from = None
         if self._owner is not None and self._owner != claimer:
-            raise ValueError(
-                f"Task {self._id!r} is already claimed by {self._owner!r}; "
-                f"release it before claiming for {claimer!r}"
-            )
+            if self.claim_is_expired():
+                recovered_from = self._owner
+            else:
+                raise ValueError(
+                    f"Task {self._id!r} is already claimed by {self._owner!r}; "
+                    f"release it before claiming for {claimer!r}"
+                )
 
-        if self._owner != claimer:
+        expires_at = None
+        if lease_seconds is not None:
+            expires_at = _lease_deadline(lease_seconds)
+
+        if self._owner != claimer or recovered_from is not None:
+            previous_owner = self._owner
             self._owner = claimer
             self._claimed_at = _now()
+            self._claim_expires_at = expires_at
             self._touch()
+            event_type = "task_claim_recovered" if recovered_from else "task_claimed"
             self._emit(
-                "task_claimed",
+                event_type,
                 reason=reason,
                 actor=resolved_actor or claimer,
                 owner=claimer,
                 claimed_at=self._claimed_at,
+                claim_expires_at=self._claim_expires_at,
+                previous_owner=previous_owner,
             )
-        elif self._claimed_at is None:
-            # Legacy claimed tasks may have an owner and no timestamp. Stamp
-            # the reclaim so later observers can see when this worker last
-            # confirmed the claim, without treating the stamp as a lease.
-            self._claimed_at = _now()
-            self._touch()
+        else:
+            changed = False
+            if self._claimed_at is None:
+                # Legacy claimed tasks may have an owner and no timestamp.
+                self._claimed_at = _now()
+                changed = True
+            if lease_seconds is not None:
+                self._claim_expires_at = expires_at
+                changed = True
+            if changed:
+                self._touch()
 
         if move_active and self._stage in ("inbox", "ready"):
             self.move(
@@ -358,6 +526,34 @@ class Task(_CausalWorkItem):
                 reason=reason or f"Claimed by {claimer}",
                 actor=resolved_actor or claimer,
             )
+
+    def heartbeat(self, lease_seconds, *, actor=None):
+        """Extend a live leased claim without releasing ownership.
+
+        The caller must be the current owner, either explicitly through
+        ``as_actor()`` or by matching ``atlas.actor``. Permanent claims cannot
+        be heartbeated; reclaim with ``lease_seconds`` instead.
+        """
+        if self._owner is None:
+            raise ValueError(f"Cannot heartbeat unclaimed task {self._id!r}")
+        if self.claim_is_expired():
+            raise ValueError(
+                f"Cannot heartbeat expired claim on {self._id!r}; reclaim the task"
+            )
+        resolved_actor = self._resolve_actor(actor)
+        if resolved_actor is not None and resolved_actor != self._owner:
+            raise ValueError(
+                f"Only the current owner {self._owner!r} can heartbeat {self._id!r}"
+            )
+        self._claim_expires_at = _lease_deadline(lease_seconds)
+        self._touch()
+        self._emit(
+            "task_claim_heartbeat",
+            actor=resolved_actor or self._owner,
+            owner=self._owner,
+            claim_expires_at=self._claim_expires_at,
+        )
+        return self._claim_expires_at
 
     def release(self, *, reason=None, actor=None):
         """Release worker ownership on this Task so other workers can pick it up."""
@@ -503,12 +699,8 @@ class Task(_CausalWorkItem):
 
     def detach_task(self, task_or_id, *, reason=None, actor=None):
         """Detach a direct subtask from this Task without deleting it."""
-        if isinstance(task_or_id, str):
-            cid = task_or_id
-            child = self._atlas._tasks.get(cid)
-        else:
-            child = self._atlas._resolve_task(task_or_id)
-            cid = child.id
+        child = self._atlas._resolve_task(task_or_id)
+        cid = child.id
 
         if cid not in self._child_task_ids:
             return
@@ -555,12 +747,21 @@ class Task(_CausalWorkItem):
         }
         if self._archived:
             ctx["archived"] = True
-        if self._owner is not None:
-            ctx["owner"] = self._owner
+        live_owner = None if self.claim_is_expired() else self._owner
+        if live_owner is not None:
+            ctx["owner"] = live_owner
             if self._claimed_at is not None:
                 ctx["claimed_at"] = self._claimed_at
+            if self._claim_expires_at is not None:
+                ctx["claim_expires_at"] = self._claim_expires_at
         if self.is_held:
             ctx["hold_reason"] = self._hold_reason
+        if self._role is not None:
+            ctx["role"] = self._role
+        if self._allowed_paths:
+            ctx["allowed_paths"] = list(self._allowed_paths)
+        if self._verify is not None:
+            ctx["verify"] = self._verify
 
         parent_obj = (
             self._atlas._tasks.get(self._parent_task_id)
@@ -626,8 +827,8 @@ class Task(_CausalWorkItem):
         ctx.update({
             "summary": self._summary,
             "archived": self._archived,
-            "owner": self._owner,
-            "claimed_at": self._claimed_at,
+            "owner": live_owner,
+            "claimed_at": self._claimed_at if live_owner is not None else None,
             "hold_reason": self._hold_reason,
             "result": self.result,
             "parent": parent_stub,
@@ -671,7 +872,11 @@ class Task(_CausalWorkItem):
             "goal_ids": list(self._goal_ids),
             "owner": self._owner,
             "claimed_at": self._claimed_at,
+            "claim_expires_at": self._claim_expires_at,
             "hold_reason": self._hold_reason,
+            "role": self._role,
+            "allowed_paths": list(self._allowed_paths),
+            "verify": self._verify,
             "result": copy.deepcopy(self._result),
         })
         return data
@@ -682,6 +887,7 @@ class Task(_CausalWorkItem):
             atlas,
             {
                 "id": data["id"],
+                "alias": data.get("alias"),
                 "title": data.get("title") or "Untitled Task",
                 "summary": data.get("summary", ""),
                 "stage": data.get("stage", "inbox"),
@@ -696,6 +902,9 @@ class Task(_CausalWorkItem):
                 "owner": data.get("owner"),
                 "hold_reason": data.get("hold_reason"),
                 "result": data.get("result"),
+                "role": data.get("role"),
+                "allowed_paths": data.get("allowed_paths"),
+                "verify": data.get("verify"),
             },
             _token=_FACTORY_TOKEN,
         )
@@ -703,11 +912,16 @@ class Task(_CausalWorkItem):
         claimed_at = data.get("claimed_at")
         if claimed_at is not None and not isinstance(claimed_at, str):
             raise TypeError("claimed_at must be a string or None")
-        # An unowned task cannot carry a claim timestamp.
+        claim_expires_at = data.get("claim_expires_at")
+        if claim_expires_at is not None and not isinstance(claim_expires_at, str):
+            raise TypeError("claim_expires_at must be a string or None")
+        # An unowned task cannot carry a claim timestamp or lease.
         if task._owner is None:
             task._claimed_at = None
+            task._claim_expires_at = None
         else:
             task._claimed_at = claimed_at
+            task._claim_expires_at = claim_expires_at
         task._base_load(data)
         return task
 

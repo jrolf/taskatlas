@@ -1,11 +1,38 @@
 """Tests for full serialization round-trips, atomic saves, integrity checks, and 0.2.0 migration."""
 
 import json
+import multiprocessing
 import warnings
+from pathlib import Path
 
 import pytest
 
 import taskatlas as ta
+
+
+def _hold_save_lock(lock_path, ready, release):
+    """Hold the sibling Atlas save lock until the parent releases it.
+
+    This helper lives at module scope so ``multiprocessing`` can pickle it.
+    """
+    from taskatlas._atlas import _exclusive_file_lock
+
+    with _exclusive_file_lock(lock_path, timeout=5):
+        ready.set()
+        release.wait(timeout=10)
+
+
+def _competing_save(path, title, ready, go, results):
+    """Load the shared Atlas, add one goal, and try to save after the barrier."""
+    atlas = ta.Atlas.load(path)
+    atlas.add_goal(title)
+    ready.put(title)
+    go.wait(timeout=10)
+    try:
+        atlas.save(path)
+        results.put(("ok", title))
+    except RuntimeError as exc:
+        results.put(("stale", title, str(exc)))
 
 
 class TestFullRoundTripAndAtomicSave:
@@ -92,6 +119,87 @@ class TestFullRoundTripAndAtomicSave:
         assert recovered.generation == 2
         titles = sorted(goal.title for goal in recovered.get_goals())
         assert titles == ["Original", "Winner"]
+
+    def test_concurrent_process_saves_cannot_silently_drop_updates(self, tmp_path):
+        atlas = ta.Atlas("Shared Writers")
+        atlas.add_goal("Original")
+        path = tmp_path / "atlas.json"
+        atlas.save(path)
+
+        ready = multiprocessing.Queue()
+        go = multiprocessing.Event()
+        results = multiprocessing.Queue()
+        workers = [
+            multiprocessing.Process(
+                target=_competing_save,
+                args=(str(path), "Writer A", ready, go, results),
+            ),
+            multiprocessing.Process(
+                target=_competing_save,
+                args=(str(path), "Writer B", ready, go, results),
+            ),
+        ]
+        for worker in workers:
+            worker.start()
+        # Both processes load generation 1 before either save runs.
+        loaded = {ready.get(timeout=10), ready.get(timeout=10)}
+        assert loaded == {"Writer A", "Writer B"}
+        go.set()
+        for worker in workers:
+            worker.join(timeout=10)
+            assert worker.exitcode == 0
+
+        outcomes = [results.get(timeout=5), results.get(timeout=5)]
+        statuses = sorted(item[0] for item in outcomes)
+        assert statuses == ["ok", "stale"]
+
+        recovered = ta.Atlas.load(path)
+        titles = sorted(goal.title for goal in recovered.get_goals())
+        winner = [item[1] for item in outcomes if item[0] == "ok"][0]
+        assert titles == ["Original", winner]
+        assert recovered.generation == 2
+
+    def test_save_lock_timeout_raises_clear_error(self, tmp_path):
+        atlas = ta.Atlas("Lock Timeout")
+        atlas.add_goal("Held")
+        path = tmp_path / "atlas.json"
+        atlas.save(path)
+
+        lock_path = str(Path(str(path) + ".lock"))
+        ready = multiprocessing.Event()
+        release = multiprocessing.Event()
+        holder = multiprocessing.Process(
+            target=_hold_save_lock,
+            args=(lock_path, ready, release),
+        )
+        holder.start()
+        assert ready.wait(timeout=5)
+        try:
+            with pytest.raises(TimeoutError, match="Timed out"):
+                atlas.save(path, lock_timeout=0.2)
+        finally:
+            release.set()
+            holder.join(timeout=5)
+            assert holder.exitcode == 0
+
+        # The timed-out writer must leave the previous file intact.
+        recovered = ta.Atlas.load(path)
+        assert recovered.generation == 1
+        assert [goal.title for goal in recovered.get_goals()] == ["Held"]
+
+    def test_legacy_achieved_goal_with_unmet_criteria_still_loads(self):
+        atlas = ta.Atlas("Legacy Achieve")
+        goal = atlas.add_goal(
+            "Already closed",
+            status="active",
+            criteria=["Must be verified"],
+        )
+        payload = atlas.to_dict()
+        payload["goals"][goal.id]["status"] = "achieved"
+        restored = ta.Atlas.from_dict(payload)
+        loaded = restored.get_goal(goal.id)
+        assert loaded.status == "achieved"
+        assert loaded.unmet_criteria() == ["Must be verified"]
 
     def test_missing_generation_defaults_to_zero(self):
         atlas = ta.Atlas.from_dict({

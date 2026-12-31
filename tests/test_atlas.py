@@ -175,6 +175,76 @@ class TestTemporalCursorsAndDiffs:
         assert len(diff["notes_added"]) == 1
         assert diff["new_event_count"] >= 3
 
+    def test_merge_fast_path_adopts_idle_parent_copy(self):
+        atlas = ta.Atlas("Merge Fast")
+        goal = atlas.add_goal("Launch", status="active")
+        prereq = goal.add_task("Migrate", stage="ready")
+        downstream = goal.add_task("Deploy", stage="ready")
+        downstream.link(prereq, kind="depends_on")
+        prereq.claim("agent:worker")
+
+        child = atlas.copy()
+        child.get_task(prereq.id).complete(
+            "Migrated",
+            artifacts=["migrations/001.sql"],
+        )
+
+        report = atlas.merge(child)
+        assert report["mode"] == "fast"
+        assert atlas.get_task(prereq.id).stage == "done"
+        assert atlas.get_task(downstream.id).is_blocked is False
+        assert atlas.get_task(prereq.id).result["artifacts"] == ["migrations/001.sql"]
+
+    def test_merge_three_way_unions_notes_and_detects_conflicts(self):
+        atlas = ta.Atlas("Merge Three Way")
+        task = atlas.add_task("Shared work", stage="ready")
+        base = atlas.copy()
+
+        child = atlas.copy()
+        child.get_task(task.id).complete("Child finished")
+        child.get_task(task.id).note("Child note")
+
+        atlas.get_task(task.id).note("Parent note")
+        report = atlas.merge(child, base=base)
+        assert report["mode"] == "three_way"
+        merged = atlas.get_task(task.id)
+        assert merged.stage == "done"
+        note_texts = [note["text"] for note in merged.notes]
+        assert "Parent note" in note_texts
+        assert "Child note" in note_texts
+
+        conflicted = ta.Atlas("Conflict")
+        shared = conflicted.add_task("Race", stage="active")
+        conflict_base = conflicted.copy()
+        left = conflicted.copy()
+        right = conflicted.copy()
+        left.get_task(shared.id).complete("Left done")
+        right.get_task(shared.id).cancel("Right canceled")
+        conflicted.merge(left)
+        with pytest.raises(ValueError, match="conflict"):
+            conflicted.merge(right, base=conflict_base)
+        assert conflicted.get_task(shared.id).stage == "done"
+
+        parent = ta.Atlas("Needs Base")
+        item = parent.add_task("Work", stage="ready")
+        worker = parent.copy()
+        parent.add_goal("Parent moved")
+        worker.get_task(item.id).complete("Done")
+        with pytest.raises(ValueError, match="base="):
+            parent.merge(worker)
+
+        claimed = ta.Atlas("Claim Conflict")
+        raced = claimed.add_task("Pickup", stage="ready")
+        claim_base = claimed.copy()
+        left_claim = claimed.copy()
+        right_claim = claimed.copy()
+        left_claim.get_task(raced.id).claim("agent:left")
+        right_claim.get_task(raced.id).claim("agent:right")
+        claimed.merge(left_claim)
+        with pytest.raises(ValueError, match="conflict"):
+            claimed.merge(right_claim, base=claim_base)
+        assert claimed.get_task(raced.id).owner == "agent:left"
+
 
 class TestAtlasCompaction:
     def test_compact_archives_and_prunes_safely(self):
@@ -318,3 +388,80 @@ class TestClaimNext:
         assert claimed[0]["id"] == task.id
         assert task.owner in ("agent:one", "agent:two")
         assert task.claimed_at is not None
+
+    def test_concurrent_claim_yields_one_winner_and_one_error(self):
+        atlas = ta.Atlas("Claim Race")
+        task = atlas.add_task("Only one owner", stage="ready")
+        barrier = threading.Barrier(2)
+        winners = []
+        errors = []
+
+        def worker(name):
+            barrier.wait()
+            try:
+                task.claim(name)
+                winners.append(name)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        threads = [
+            threading.Thread(target=worker, args=("agent:one",)),
+            threading.Thread(target=worker, args=("agent:two",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert len(winners) == 1
+        assert len(errors) == 1
+        assert "already claimed" in errors[0]
+        assert task.owner == winners[0]
+
+
+class TestAliases:
+    def test_alias_resolves_in_getters_tools_and_round_trip(self, tmp_path):
+        atlas = ta.Atlas("Aliases")
+        dream = atlas.add_dream("Vision", alias="DREAM-1", status="active")
+        goal = dream.add_goal("Ship", alias="G1", status="active")
+        task = goal.add_task("Write parser", alias="T3", stage="ready")
+
+        assert atlas.get_dream("DREAM-1") is dream
+        assert atlas.get_goal("G1") is goal
+        assert atlas.get_task("T3") is task
+        assert atlas.get_entity("T3") is task
+        assert atlas.get_task(task.id) is task
+        assert atlas.get_tasks(id="T3") == [task]
+        assert atlas.queue(goal_id="G1")[0]["id"] == task.id
+
+        inspect = atlas.dispatch("atlas_inspect", {"entity_id": "T3"})
+        assert inspect["ok"] is True
+        assert inspect["result"]["id"] == task.id
+
+        complete = atlas.dispatch(
+            "atlas_complete_task",
+            {"task_id": "T3", "summary": "Parser landed"},
+        )
+        assert complete["ok"] is True
+        assert task.stage == "done"
+
+        path = tmp_path / "atlas.json"
+        atlas.save(path)
+        restored = ta.Atlas.load(path)
+        assert restored.get_task("T3").id == task.id
+        assert restored.get_goal("G1").alias == "G1"
+
+    def test_duplicate_and_colliding_aliases_are_rejected(self):
+        atlas = ta.Atlas("Alias Guards")
+        first = atlas.add_task("First", alias="T3")
+        with pytest.raises(ValueError, match="already used"):
+            atlas.add_task("Second", alias="T3")
+        with pytest.raises(ValueError, match="canonical"):
+            atlas.add_goal("Collides", alias=first.id)
+
+        other = atlas.add_task("Other")
+        other.set_alias("JOIN-2")
+        assert atlas.get_task("JOIN-2") is other
+        other.set_alias(None)
+        with pytest.raises(KeyError):
+            atlas.get_task("JOIN-2")

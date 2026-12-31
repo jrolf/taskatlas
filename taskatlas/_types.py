@@ -18,8 +18,9 @@ GOAL_STATUSES = (
 
 TERMINAL_GOAL_STATUSES = frozenset({"achieved", "abandoned"})
 
-# Additive acceptance-criterion verdicts. Criteria remain string labels;
-# these statuses record evaluation without gating Goal.achieve().
+# Acceptance-criterion verdicts. Criteria remain string labels; these
+# statuses record evaluation. Goal.achieve() requires every criterion to
+# be ``passed`` unless the caller supplies an explicit force override.
 CRITERION_VERDICTS = (
     "open",
     "passed",

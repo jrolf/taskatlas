@@ -163,6 +163,204 @@ def _normalize_legacy_task(tdata):
     return out
 
 
+_UNION_LIST_KEYS = frozenset({
+    "tags",
+    "goal_ids",
+    "task_ids",
+    "child_goal_ids",
+    "child_task_ids",
+    "link_ids",
+    "allowed_paths",
+    "criteria",
+})
+
+
+def _event_id_list(atlas):
+    """Return event IDs in log order."""
+    return [event.id for event in atlas._events]
+
+
+def _events_are_prefix(parent, child):
+    """Return True when *parent* has not appended events since *child* was copied."""
+    parent_ids = _event_id_list(parent)
+    child_ids = _event_id_list(child)
+    if len(child_ids) < len(parent_ids):
+        return False
+    return child_ids[: len(parent_ids)] == parent_ids
+
+
+def _union_notes(parent_notes, child_notes, base_notes):
+    """Union append-only notes by note ID, keeping first-seen order."""
+    merged = []
+    seen = set()
+    for collection in (base_notes or [], parent_notes or [], child_notes or []):
+        for note in collection:
+            note_id = note.get("id")
+            if note_id in seen:
+                continue
+            seen.add(note_id)
+            merged.append(copy.deepcopy(note))
+    return merged
+
+
+def _union_values(parent_values, child_values):
+    """Union two lists while preserving parent order, then child extras."""
+    merged = []
+    for item in list(parent_values or []) + list(child_values or []):
+        if item not in merged:
+            merged.append(copy.deepcopy(item) if isinstance(item, (dict, list)) else item)
+    return merged
+
+
+def _merge_mapping_three_way(parent_map, child_map, base_map, conflicts, label):
+    """Three-way merge a dict of JSON-like values, recording conflicts."""
+    parent_map = parent_map or {}
+    child_map = child_map or {}
+    base_map = base_map or {}
+    merged = {}
+    keys = set(parent_map) | set(child_map) | set(base_map)
+    for key in keys:
+        parent_val = parent_map.get(key)
+        child_val = child_map.get(key)
+        base_val = base_map.get(key)
+        if parent_val == child_val:
+            if parent_val is not None or key in parent_map or key in child_map:
+                merged[key] = copy.deepcopy(parent_val)
+            continue
+        if parent_val == base_val:
+            if key in child_map:
+                merged[key] = copy.deepcopy(child_val)
+            continue
+        if child_val == base_val:
+            if key in parent_map:
+                merged[key] = copy.deepcopy(parent_val)
+            continue
+        conflicts.append({
+            "kind": "field",
+            "entity": label,
+            "field": key,
+            "parent": parent_val,
+            "child": child_val,
+        })
+    return merged
+
+
+def _merge_entity_three_way(parent_ent, child_ent, base_ent, conflicts, entity_id):
+    """Three-way merge one serialized Dream, Goal, or Task."""
+    merged = copy.deepcopy(parent_ent)
+    keys = set(parent_ent) | set(child_ent) | set(base_ent)
+    for key in keys:
+        if key == "notes":
+            merged["notes"] = _union_notes(
+                parent_ent.get("notes"),
+                child_ent.get("notes"),
+                base_ent.get("notes"),
+            )
+            continue
+        if key == "criterion_verdicts":
+            merged["criterion_verdicts"] = _merge_mapping_three_way(
+                parent_ent.get("criterion_verdicts"),
+                child_ent.get("criterion_verdicts"),
+                base_ent.get("criterion_verdicts"),
+                conflicts,
+                entity_id,
+            )
+            continue
+        if key == "updated_at":
+            stamps = [
+                stamp
+                for stamp in (
+                    parent_ent.get("updated_at"),
+                    child_ent.get("updated_at"),
+                )
+                if stamp
+            ]
+            merged[key] = max(stamps) if stamps else parent_ent.get("updated_at")
+            continue
+        if key in _UNION_LIST_KEYS:
+            parent_val = parent_ent.get(key) or []
+            child_val = child_ent.get(key) or []
+            base_val = base_ent.get(key) or []
+            if parent_val == child_val:
+                merged[key] = copy.deepcopy(parent_val)
+            elif parent_val == base_val:
+                merged[key] = copy.deepcopy(child_val)
+            elif child_val == base_val:
+                merged[key] = copy.deepcopy(parent_val)
+            else:
+                merged[key] = _union_values(parent_val, child_val)
+            continue
+
+        parent_val = parent_ent.get(key)
+        child_val = child_ent.get(key)
+        base_val = base_ent.get(key)
+        if parent_val == child_val:
+            merged[key] = copy.deepcopy(parent_val)
+            continue
+        if parent_val == base_val:
+            merged[key] = copy.deepcopy(child_val)
+            continue
+        if child_val == base_val:
+            merged[key] = copy.deepcopy(parent_val)
+            continue
+        conflicts.append({
+            "kind": "field",
+            "entity_id": entity_id,
+            "field": key,
+            "parent": parent_val,
+            "child": child_val,
+        })
+    return merged
+
+
+def _merge_collection_three_way(parent_map, child_map, base_map, conflicts, kind):
+    """Three-way merge a serialized entity or link registry."""
+    merged = {}
+    ids = set(parent_map) | set(child_map) | set(base_map)
+    for entity_id in ids:
+        parent_ent = parent_map.get(entity_id)
+        child_ent = child_map.get(entity_id)
+        base_ent = base_map.get(entity_id)
+        if parent_ent == child_ent:
+            if parent_ent is not None:
+                merged[entity_id] = copy.deepcopy(parent_ent)
+            continue
+        if parent_ent == base_ent:
+            if child_ent is not None:
+                merged[entity_id] = copy.deepcopy(child_ent)
+            continue
+        if child_ent == base_ent:
+            if parent_ent is not None:
+                merged[entity_id] = copy.deepcopy(parent_ent)
+            continue
+        if parent_ent is None or child_ent is None or base_ent is None:
+            conflicts.append({
+                "kind": kind,
+                "entity_id": entity_id,
+                "parent": parent_ent,
+                "child": child_ent,
+            })
+            continue
+        merged[entity_id] = _merge_entity_three_way(
+            parent_ent,
+            child_ent,
+            base_ent,
+            conflicts,
+            entity_id,
+        )
+    return merged
+
+
+def _union_events(parent_events, child_events):
+    """Union serialized events by ID and restore chronological order."""
+    by_id = {}
+    for event in list(parent_events or []) + list(child_events or []):
+        by_id[event["id"]] = copy.deepcopy(event)
+    merged = list(by_id.values())
+    merged.sort(key=lambda event: (event.get("timestamp") or "", event.get("id") or ""))
+    return merged
+
+
 def _normalize_legacy_link(ldata):
     """Migrate schema 0.2.0 link kinds ('blocks', 'supports', etc.) to canonical 3 kinds."""
     out = copy.deepcopy(ldata)
@@ -237,6 +435,9 @@ class Atlas:
         self._events = []
         self._event_ids = set()
         self._events_by_entity = {}
+        # Caller-stable aliases resolve to canonical entity IDs. Aliases never
+        # replace generated IDs; they only provide a join key for harnesses.
+        self._alias_index = {}
         # In-process mutations and consistent reads share one reentrant lock.
         # Cross-process writers are handled separately by save() generation CAS.
         self._lock = threading.RLock()
@@ -329,14 +530,31 @@ class Atlas:
     def _all_entity_ids(self):
         return set(self._dreams) | set(self._goals) | set(self._tasks)
 
+    def _canonical_entity_id(self, entity_id):
+        """Return the canonical ID for *entity_id* or an alias, else *entity_id*."""
+        if entity_id in self._tasks or entity_id in self._goals or entity_id in self._dreams:
+            return entity_id
+        return self._alias_index.get(entity_id, entity_id)
+
     def _find_entity(self, entity_id):
-        if entity_id in self._tasks:
-            return self._tasks[entity_id]
-        if entity_id in self._goals:
-            return self._goals[entity_id]
-        if entity_id in self._dreams:
-            return self._dreams[entity_id]
+        canonical = self._canonical_entity_id(entity_id)
+        if canonical in self._tasks:
+            return self._tasks[canonical]
+        if canonical in self._goals:
+            return self._goals[canonical]
+        if canonical in self._dreams:
+            return self._dreams[canonical]
         return None
+
+    def _ensure_unique_alias(self, alias, *, entity_id=None):
+        """Reject an alias that collides with a canonical ID or another alias."""
+        if alias in self._all_entity_ids() and alias != entity_id:
+            raise ValueError(
+                f"Alias {alias!r} collides with an existing canonical entity ID"
+            )
+        owner = self._alias_index.get(alias)
+        if owner is not None and owner != entity_id:
+            raise ValueError(f"Alias {alias!r} is already used by {owner!r}")
 
     def _record_event(self, event):
         self._events.append(event)
@@ -405,6 +623,10 @@ class Atlas:
     def _ensure_unique_id(self, entity_id):
         if entity_id in self._all_entity_ids():
             raise ValueError(f"An entity with id {entity_id!r} already exists in this Atlas")
+        if entity_id in self._alias_index:
+            raise ValueError(
+                f"An entity with id {entity_id!r} collides with an existing alias"
+            )
 
     def _create_dream(self, opts):
         actor = opts.get("actor")
@@ -422,17 +644,26 @@ class Atlas:
 
         dream_id = opts.get("dream_id")
         parent_goal_id = opts.get("parent_goal_id")
+        if dream_id is not None:
+            dream_id = self.get_dream(dream_id).id
+            opts["dream_id"] = dream_id
+        if parent_goal_id is not None:
+            parent_goal_id = self.get_goal(parent_goal_id).id
+            opts["parent_goal_id"] = parent_goal_id
         if dream_id is not None and parent_goal_id is not None:
             raise ValueError(
                 "A subgoal inherits its parent Goal's Dream; cannot specify both "
                 "dream_id and parent_goal_id"
             )
-        if dream_id is not None and dream_id not in self._dreams:
-            raise KeyError(f"No dream with id {dream_id!r}")
-        if parent_goal_id is not None and parent_goal_id not in self._goals:
-            raise KeyError(f"No goal with id {parent_goal_id!r}")
 
+        # ``force`` is a create-time override, not a stored Goal field.
+        force = bool(opts.pop("force", False))
         goal = Goal(self, opts, _token=_FACTORY_TOKEN)
+        # Load reconstructs achieved Goals as-is, including legacy payloads
+        # whose criteria were never given verdicts. New creates cannot start
+        # achieved while criteria remain unmet unless force=True is supplied.
+        if goal.status == "achieved":
+            goal._require_passed_criteria(force=force)
         self._goals[goal.id] = goal
         goal._emit("goal_created", actor=actor, title=goal.title)
         return goal
@@ -443,11 +674,14 @@ class Atlas:
             self._ensure_unique_id(opts["id"])
 
         parent_task_id = opts.get("parent_task_id")
-        if parent_task_id is not None and parent_task_id not in self._tasks:
-            raise KeyError(f"No task with id {parent_task_id!r}")
+        if parent_task_id is not None:
+            parent_task_id = self.get_task(parent_task_id).id
+            opts["parent_task_id"] = parent_task_id
+        resolved_goal_ids = []
         for gid in opts.get("goal_ids") or []:
-            if gid not in self._goals:
-                raise KeyError(f"No goal with id {gid!r}")
+            resolved_goal_ids.append(self.get_goal(gid).id)
+        if opts.get("goal_ids") is not None:
+            opts["goal_ids"] = resolved_goal_ids
 
         task = Task(self, opts, _token=_FACTORY_TOKEN)
         self._tasks[task.id] = task
@@ -474,11 +708,11 @@ class Atlas:
         from taskatlas._base import _parse_options
 
         opts = _parse_options(title_or_payload, "title", kwargs, "goal")
-        dream_id = opts.get("dream_id")
-        parent_goal_id = opts.get("parent_goal_id")
         actor = opts.get("actor")
 
         goal = self._create_goal(opts)
+        dream_id = goal.dream_id
+        parent_goal_id = goal.parent_goal_id
         if dream_id is not None:
             dream = self._dreams[dream_id]
             if goal.id not in dream._goal_ids:
@@ -502,11 +736,11 @@ class Atlas:
         from taskatlas._base import _parse_options
 
         opts = _parse_options(title_or_payload, "title", kwargs, "task")
-        parent_task_id = opts.get("parent_task_id")
-        goal_ids = list(opts.get("goal_ids") or [])
         actor = opts.get("actor")
 
         task = self._create_task(opts)
+        parent_task_id = task.parent_task_id
+        goal_ids = list(task.goal_ids)
         for gid in goal_ids:
             goal = self._goals[gid]
             if task.id not in goal._task_ids:
@@ -526,28 +760,31 @@ class Atlas:
     # ------------------------------------------------------------------
 
     def get_dream(self, dream_id):
-        """Return a Dream by ID, raising KeyError when absent."""
+        """Return a Dream by canonical ID or alias, raising KeyError when absent."""
+        canonical = self._canonical_entity_id(dream_id)
         try:
-            return self._dreams[dream_id]
+            return self._dreams[canonical]
         except KeyError:
             raise KeyError(f"No dream with id {dream_id!r}") from None
 
     def get_goal(self, goal_id):
-        """Return a Goal by ID, raising KeyError when absent."""
+        """Return a Goal by canonical ID or alias, raising KeyError when absent."""
+        canonical = self._canonical_entity_id(goal_id)
         try:
-            return self._goals[goal_id]
+            return self._goals[canonical]
         except KeyError:
             raise KeyError(f"No goal with id {goal_id!r}") from None
 
     def get_task(self, task_id):
-        """Return a Task by ID, raising KeyError when absent."""
+        """Return a Task by canonical ID or alias, raising KeyError when absent."""
+        canonical = self._canonical_entity_id(task_id)
         try:
-            return self._tasks[task_id]
+            return self._tasks[canonical]
         except KeyError:
             raise KeyError(f"No task with id {task_id!r}") from None
 
     def get_entity(self, entity_id):
-        """Return any Dream, Goal, or Task by ID, raising KeyError when absent."""
+        """Return any Dream, Goal, or Task by canonical ID or alias."""
         found = self._find_entity(entity_id)
         if found is None:
             raise KeyError(f"No entity with id {entity_id!r}")
@@ -795,6 +1032,136 @@ class Atlas:
             "new_event_count": new_event_count,
         }
 
+    def _adopt_atlas_state(self, source):
+        """Replace this Atlas graph with *source* while keeping identity and generation.
+
+        Generation stays on the parent so a later ``save()`` still compare-and-
+        swaps against the file this Atlas loaded. Entity objects are rebound to
+        this Atlas instance.
+        """
+        loaded = Atlas.from_dict(source.to_dict())
+        generation = self._generation
+        self._name = loaded._name
+        self._meta = loaded._meta
+        self._created_at = loaded._created_at
+        self._updated_at = loaded._updated_at
+        self._dreams = loaded._dreams
+        self._goals = loaded._goals
+        self._tasks = loaded._tasks
+        self._links = loaded._links
+        self._events = loaded._events
+        self._alias_index = loaded._alias_index
+        self._rebuild_event_index()
+        for entity in (
+            list(self._dreams.values())
+            + list(self._goals.values())
+            + list(self._tasks.values())
+        ):
+            entity._atlas = self
+        self._generation = generation
+
+    def merge(self, other, *, base=None):
+        """Reconcile a copied Atlas back onto this parent Atlas.
+
+        Fast path: if this Atlas has not appended events since *other* was
+        copied, adopt the child state. Diverged path: require ``base=``, the
+        snapshot taken at copy time, and three-way merge. Notes and events
+        union. Conflicting terminal states, claims, scalar edits, or cyclic
+        ``depends_on`` edges raise ``ValueError`` instead of last-write-win.
+
+        ``diff()`` remains the read-only preview. Merge mutates ``self`` and
+        returns a small report.
+        """
+        if not isinstance(other, Atlas):
+            raise TypeError(f"merge() expects another Atlas, got {type(other).__name__}")
+        if base is not None and not isinstance(base, Atlas):
+            raise TypeError(f"merge() base must be an Atlas, got {type(base).__name__}")
+
+        parent_event_count = len(self._events)
+        child_event_count = len(other._events)
+
+        if _events_are_prefix(self, other):
+            self._adopt_atlas_state(other)
+            return {
+                "mode": "fast",
+                "events_added": max(0, child_event_count - parent_event_count),
+            }
+
+        if base is None:
+            raise ValueError(
+                "merge() requires base= when the parent Atlas has moved since the copy"
+            )
+
+        parent_payload = self.to_dict()
+        child_payload = other.to_dict()
+        base_payload = base.to_dict()
+        conflicts = []
+
+        merged = copy.deepcopy(parent_payload)
+        for field in ("name", "meta"):
+            parent_val = parent_payload.get(field)
+            child_val = child_payload.get(field)
+            base_val = base_payload.get(field)
+            if parent_val == child_val or child_val == base_val:
+                merged[field] = copy.deepcopy(parent_val)
+            elif parent_val == base_val:
+                merged[field] = copy.deepcopy(child_val)
+            else:
+                conflicts.append({
+                    "kind": "atlas",
+                    "field": field,
+                    "parent": parent_val,
+                    "child": child_val,
+                })
+
+        merged["dreams"] = _merge_collection_three_way(
+            parent_payload.get("dreams") or {},
+            child_payload.get("dreams") or {},
+            base_payload.get("dreams") or {},
+            conflicts,
+            "dream",
+        )
+        merged["goals"] = _merge_collection_three_way(
+            parent_payload.get("goals") or {},
+            child_payload.get("goals") or {},
+            base_payload.get("goals") or {},
+            conflicts,
+            "goal",
+        )
+        merged["tasks"] = _merge_collection_three_way(
+            parent_payload.get("tasks") or {},
+            child_payload.get("tasks") or {},
+            base_payload.get("tasks") or {},
+            conflicts,
+            "task",
+        )
+        merged["links"] = _merge_collection_three_way(
+            parent_payload.get("links") or {},
+            child_payload.get("links") or {},
+            base_payload.get("links") or {},
+            conflicts,
+            "link",
+        )
+        merged["events"] = _union_events(
+            parent_payload.get("events"),
+            child_payload.get("events"),
+        )
+        merged["generation"] = self._generation
+
+        if conflicts:
+            raise ValueError(f"Atlas merge conflict: {conflicts}")
+
+        try:
+            loaded = Atlas.from_dict(merged)
+        except ValueError as exc:
+            raise ValueError(f"Atlas merge conflict: {exc}") from exc
+
+        self._adopt_atlas_state(loaded)
+        return {
+            "mode": "three_way",
+            "events_added": max(0, len(self._events) - parent_event_count),
+        }
+
     def compact(
         self,
         *,
@@ -906,6 +1273,8 @@ class Atlas:
                         ledger["done_tasks"] += 1
                     elif task.stage == "canceled":
                         ledger["canceled_tasks"] += 1
+                    if task.alias is not None:
+                        self._alias_index.pop(task.alias, None)
                     del self._tasks[tid]
                     pruned_tasks += 1
                     changed = True
@@ -952,6 +1321,8 @@ class Atlas:
                         ledger["achieved_goals"] += 1
                     elif goal.status == "abandoned":
                         ledger["abandoned_goals"] += 1
+                    if goal.alias is not None:
+                        self._alias_index.pop(goal.alias, None)
                     del self._goals[gid]
                     pruned_goals += 1
                     changed = True
@@ -964,6 +1335,8 @@ class Atlas:
                     continue
                 _purge_entity_links(dream)
                 ledger["archived_dreams"] += 1
+                if dream.alias is not None:
+                    self._alias_index.pop(dream.alias, None)
                 del self._dreams[did]
                 pruned_dreams += 1
 
@@ -1087,6 +1460,7 @@ class Atlas:
         dream_id=None,
         move_active=True,
         context_mode="full",
+        lease_seconds=None,
         reason=None,
         actor=None,
     ):
@@ -1128,6 +1502,7 @@ class Atlas:
         task.claim(
             worker,
             move_active=move_active,
+            lease_seconds=lease_seconds,
             reason=reason,
             actor=claim_actor,
         )
@@ -1143,23 +1518,33 @@ class Atlas:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def tool_schemas():
-        """Return portable JSON-Schema tool descriptors for LLM tool use."""
+    def tool_schemas(profile="full"):
+        """Return portable JSON-Schema tool descriptors for LLM tool use.
+
+        ``profile='full'`` is the planner surface. ``profile='worker'`` is the
+        short hop-0 loop.
+        """
         from taskatlas._tools import get_tool_schemas
 
-        return get_tool_schemas()
+        return get_tool_schemas(profile=profile)
 
-    def dispatch(self, tool_name, arguments=None, *, actor=None):
+    def dispatch(self, tool_name, arguments=None, *, actor=None, profile="full"):
         """Execute one named agent tool call and return a structured receipt dict."""
         from taskatlas._tools import dispatch_tool
 
-        return dispatch_tool(self, tool_name, arguments, actor=actor)
+        return dispatch_tool(
+            self,
+            tool_name,
+            arguments,
+            actor=actor,
+            profile=profile,
+        )
 
-    def as_tools(self, *, actor=None):
+    def as_tools(self, *, actor=None, profile="full"):
         """Return ``[{name, description, parameters, fn}, ...]`` specs ready for ThoughtFlow."""
         from taskatlas._tools import build_bound_tools
 
-        return build_bound_tools(self, actor=actor)
+        return build_bound_tools(self, actor=actor, profile=profile)
 
     # ------------------------------------------------------------------
     # Serialization, POSIX-atomic file I/O, and referential integrity
